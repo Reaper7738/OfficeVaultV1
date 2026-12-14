@@ -1,6 +1,7 @@
 /**
  * rag-engine.js
  * 3-Tier Local RAG Retrieval Engine, Persisted FileSystemDirectoryHandle Manager,
+ * Automatic Cache Wipe on Folder Change, One-Click Delete All Folder Data Control,
  * Cross-Lingual (English / Marathi / Hindi) Query Expander,
  * Tier 3 On-Demand <canvas> Vision Renderer, and Stateless Gemini REST Client.
  */
@@ -79,8 +80,14 @@
       return new Promise((resolve, reject) => {
         const tx = db.transaction(HANDLE_STORE, 'readwrite');
         tx.objectStore(HANDLE_STORE).put(handle, 'root_office_dir');
-        tx.oncomplete = () => resolve();
-        tx.onerror = () => reject(tx.error);
+        tx.oncomplete = () => {
+          db.close();
+          resolve();
+        };
+        tx.onerror = () => {
+          db.close();
+          reject(tx.error);
+        };
       });
     }
 
@@ -90,11 +97,206 @@
         return await new Promise((resolve, reject) => {
           const tx = db.transaction(HANDLE_STORE, 'readonly');
           const req = tx.objectStore(HANDLE_STORE).get('root_office_dir');
-          req.onsuccess = () => resolve(req.result || null);
-          req.onerror = () => reject(req.error);
+          req.onsuccess = () => {
+            db.close();
+            resolve(req.result || null);
+          };
+          req.onerror = () => {
+            db.close();
+            reject(req.error);
+          };
         });
       } catch (_) {
         return null;
+      }
+    }
+
+    /**
+     * Completely stops background indexing and deletes all stored folder data,
+     * extracted text records, and saved directory handles from the browser.
+     * Leaves Master PIN, API Key, Finalized Vault, and Learned Rules untouched.
+     */
+    async wipeAllFolderData({ keepUiConnected = false } = {}) {
+      // 1. Stop any running Web Worker immediately
+      if (this.worker) {
+        try {
+          this.worker.postMessage({ type: 'STOP' });
+          this.worker.terminate();
+        } catch (_) {}
+        this.worker = null;
+      }
+
+      // 2. Clear in-memory handle, metadata cache, and MiniSearch index
+      this.dirHandle = null;
+      this.metadataCache = [];
+      this._initMiniSearch();
+
+      // 3. Clear object store first (guarantees instant wipe even if DB drop is deferred),
+      //    then delete the entire OfficeVaultArchiveIndexDB database
+      await new Promise((resolve) => {
+        try {
+          const openReq = indexedDB.open(INDEX_DB_NAME, 1);
+          openReq.onsuccess = (e) => {
+            const db = e.target.result;
+            if (db.objectStoreNames.contains(INDEX_STORE)) {
+              const tx = db.transaction(INDEX_STORE, 'readwrite');
+              tx.objectStore(INDEX_STORE).clear();
+              tx.oncomplete = () => {
+                db.close();
+                resolve();
+              };
+              tx.onerror = () => {
+                db.close();
+                resolve();
+              };
+            } else {
+              db.close();
+              resolve();
+            }
+          };
+          openReq.onerror = () => resolve();
+        } catch (_) {
+          resolve();
+        }
+      });
+
+      await new Promise((resolve) => {
+        try {
+          const delReq = indexedDB.deleteDatabase(INDEX_DB_NAME);
+          delReq.onsuccess = () => resolve();
+          delReq.onerror = () => resolve();
+          delReq.onblocked = () => resolve();
+        } catch (_) {
+          resolve();
+        }
+      });
+
+      // 4. Delete saved FileSystemDirectoryHandle from OfficeVaultHandleDB
+      await new Promise((resolve) => {
+        try {
+          const delHandleReq = indexedDB.deleteDatabase(HANDLE_DB_NAME);
+          delHandleReq.onsuccess = () => resolve();
+          delHandleReq.onerror = () => resolve();
+          delHandleReq.onblocked = () => resolve();
+        } catch (_) {
+          resolve();
+        }
+      });
+
+      // 5. Reset Sidebar UI cleanly if requested
+      if (!keepUiConnected) {
+        this._resetSidebarToStandalone();
+      } else {
+        this._resetProgressBarOnly();
+      }
+    }
+
+    _resetProgressBarOnly() {
+      const lbl = document.getElementById('indexProgressLabel');
+      const pct = document.getElementById('indexPercentLabel');
+      const bar = document.getElementById('indexProgressBar');
+      const chips = document.getElementById('categoryChips');
+      const pauseBtn = document.getElementById('pauseResumeIndexBtn');
+
+      if (lbl) lbl.textContent = 'Scanning new folder tree...';
+      if (pct) pct.textContent = '0%';
+      if (bar) bar.style.width = '0%';
+      if (chips) chips.innerHTML = '';
+      if (pauseBtn) pauseBtn.textContent = '⏸ Pause';
+    }
+
+    _resetSidebarToStandalone() {
+      const badge = document.getElementById('archiveModeBadge');
+      const discBox = document.getElementById('archiveDisconnectedBox');
+      const connBox = document.getElementById('archiveConnectedBox');
+      const reconBtn = document.getElementById('reconnectFolderBtn');
+      const deleteDisconnectedBtn = document.getElementById('deleteDisconnectedCacheBtn');
+
+      if (badge) {
+        badge.textContent = 'Standalone';
+        badge.className = 'status-pill pill-standalone';
+      }
+      if (connBox) connBox.classList.add('hidden');
+      if (discBox) discBox.classList.remove('hidden');
+      if (reconBtn) reconBtn.classList.add('hidden');
+      if (deleteDisconnectedBtn) deleteDisconnectedBtn.classList.add('hidden');
+
+      this._resetProgressBarOnly();
+    }
+
+    _showTransientNotice(message, isError = false) {
+      const container = document.getElementById('toastContainer');
+      if (!container) return;
+      const el = document.createElement('div');
+      el.className = `toast ${isError ? 'error' : 'success'}`;
+      el.textContent = message;
+      container.appendChild(el);
+      setTimeout(() => {
+        el.style.opacity = '0';
+        setTimeout(() => el.remove(), 250);
+      }, 3600);
+    }
+
+    /**
+     * Injects the "🗑️ Delete" button into the sidebar Archive panel automatically
+     * so users can delete all browser-cached folder data in one click.
+     */
+    injectDeleteFolderControls() {
+      // 1. Add Delete button right next to "Change" when a folder is connected
+      const folderNameRow = document.querySelector('#archiveConnectedBox .folder-name-row');
+      if (folderNameRow && !document.getElementById('deleteFolderDataBtn')) {
+        const changeBtn = document.getElementById('changeFolderBtn');
+        const actionWrap = document.createElement('div');
+        actionWrap.style.display = 'inline-flex';
+        actionWrap.style.alignItems = 'center';
+        actionWrap.style.gap = '8px';
+
+        const delBtn = document.createElement('button');
+        delBtn.type = 'button';
+        delBtn.id = 'deleteFolderDataBtn';
+        delBtn.className = 'link-btn';
+        delBtn.style.color = '#fca5a5';
+        delBtn.title = 'Delete all indexed folder data from browser';
+        delBtn.textContent = '🗑️ Delete';
+
+        delBtn.onclick = async () => {
+          const confirmed = window.confirm(
+            'Delete ALL indexed folder data and disconnect the local folder from this browser?\n\n(Your Master PIN, Gemini API Key, Finalized Reference Vault, and Learned Rules will stay safe.)'
+          );
+          if (!confirmed) return;
+          await this.wipeAllFolderData({ keepUiConnected: false });
+          this._showTransientNotice('All local folder data & index cache deleted from browser.');
+        };
+
+        if (changeBtn && changeBtn.parentNode === folderNameRow) {
+          folderNameRow.removeChild(changeBtn);
+          actionWrap.appendChild(changeBtn);
+        }
+        actionWrap.appendChild(delBtn);
+        folderNameRow.appendChild(actionWrap);
+      }
+
+      // 2. Also add a "🗑️ Delete Cached Folder Data" button in the disconnected panel
+      //    for cases where cached data exists from a previous session
+      const discBox = document.getElementById('archiveDisconnectedBox');
+      if (discBox && !document.getElementById('deleteDisconnectedCacheBtn')) {
+        const discDelBtn = document.createElement('button');
+        discDelBtn.type = 'button';
+        discDelBtn.id = 'deleteDisconnectedCacheBtn';
+        discDelBtn.className = 'btn btn-danger-soft btn-block btn-sm hidden';
+        discDelBtn.style.marginTop = '6px';
+        discDelBtn.textContent = '🗑️ Delete Stored Folder Data';
+
+        discDelBtn.onclick = async () => {
+          const confirmed = window.confirm(
+            'Delete ALL stored folder data and saved folder link from this browser?'
+          );
+          if (!confirmed) return;
+          await this.wipeAllFolderData({ keepUiConnected: false });
+          this._showTransientNotice('Stored folder data deleted from browser.');
+        };
+
+        discBox.appendChild(discDelBtn);
       }
     }
 
@@ -115,8 +317,14 @@
         const records = await new Promise((resolve, reject) => {
           const tx = db.transaction(INDEX_STORE, 'readonly');
           const req = tx.objectStore(INDEX_STORE).getAll();
-          req.onsuccess = () => resolve(req.result || []);
-          req.onerror = () => reject(req.error);
+          req.onsuccess = () => {
+            db.close();
+            resolve(req.result || []);
+          };
+          req.onerror = () => {
+            db.close();
+            reject(req.error);
+          };
         });
 
         this.metadataCache = records;
@@ -124,12 +332,23 @@
           this._initMiniSearch();
           this.miniSearch.addAll(records);
         }
+
+        // Reveal the Delete button in disconnected mode if cached files exist
+        const discDelBtn = document.getElementById('deleteDisconnectedCacheBtn');
+        if (discDelBtn && records.length > 0) {
+          discDelBtn.classList.remove('hidden');
+        }
+
         return records.length;
       } catch (_) {
         return 0;
       }
     }
 
+    /**
+     * Connects a new local folder and automatically wipes 100% of the previous
+     * folder's cached data before starting the new index.
+     */
     async connectNewFolder() {
       if (!window.showDirectoryPicker) {
         throw new Error(
@@ -137,6 +356,10 @@
         );
       }
       const handle = await window.showDirectoryPicker({ mode: 'read' });
+
+      // Automatically clear the complete previous folder cache before indexing the new folder
+      await this.wipeAllFolderData({ keepUiConnected: true });
+
       this.dirHandle = handle;
       await this.saveDirectoryHandle(handle);
       this.startBackgroundIndexing(handle);
@@ -232,7 +455,6 @@
         for (const term of queryTerms) {
           if (hay.includes(term)) hits++;
         }
-        // Always include top vault items if query is broad or has matches
         const baseScore = hits > 0 ? hits * 4.5 + 5 : 1.5;
         results.push({
           sourceType: 'FINALIZED_VAULT',
@@ -488,5 +710,12 @@
     }
   }
 
-  global.OfficeRagEngine = new LocalRagEngine();
+  const engine = new LocalRagEngine();
+  global.OfficeRagEngine = engine;
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', () => engine.injectDeleteFolderControls());
+  } else {
+    engine.injectDeleteFolderControls();
+  }
 })(window);
