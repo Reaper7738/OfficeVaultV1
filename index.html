@@ -3,137 +3,530 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>OfficeVault AI — CIDCO Marketing (Commercial) Drafting & RAG</title>
-  <link rel="stylesheet" href="./styles.css" />
-  <!-- Reliable CDN Libraries (Zero Build Tools Required) -->
-  <script src="https://cdn.jsdelivr.net/npm/marked@12.0.2/marked.min.js"></script>
-  <script src="https://cdn.jsdelivr.net/npm/minisearch@7.1.0/dist/umd/index.min.js"></script>
-  <script src="https://cdn.jsdelivr.net/npm/jszip@3.10.1/dist/jszip.min.js"></script>
-  <script src="https://cdn.jsdelivr.net/npm/docx@8.5.0/build/index.umd.min.js"></script>
-  <script src="https://cdn.jsdelivr.net/npm/pdfjs-dist@3.11.174/build/pdf.min.js"></script>
+  <meta name="referrer" content="no-referrer" />
+  <meta
+    http-equiv="Content-Security-Policy"
+    content="default-src 'self'; script-src 'self' https://cdnjs.cloudflare.com; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; worker-src 'self' blob: https://cdnjs.cloudflare.com; connect-src 'self' https://generativelanguage.googleapis.com https://cdnjs.cloudflare.com; object-src 'none'; base-uri 'self'; form-action 'self';"
+  />
+  <title>OfficeVault AI — Secure Administrative Drafting</title>
+  <link rel="stylesheet" href="styles.css" />
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.2/jszip.min.js" defer></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js" defer></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/marked/15.0.7/marked.min.js" defer></script>
+  <script src="crypto-vault.js" defer></script>
+  <script src="cidco-brain.js" defer></script>
+  <script src="docx-engine.js" defer></script>
+  <script src="rag-engine.js" defer></script>
+  <script src="app.js" defer></script>
 </head>
-<body>
-  <!-- Drag & Drop Overlay -->
-  <div id="dropOverlay" class="drop-overlay hidden">
-    <div class="drop-overlay-card">
-      <div class="drop-icon">📄</div>
-      <h3>Drop Noting Scan, Photo, PDF, or .DOCX</h3>
-      <p>Supports English, Marathi &amp; Hindi handwritten/printed scans</p>
-    </div>
-  </div>
-
-  <!-- Master PIN Lock / Setup Modal -->
-  <div id="pinModal" class="modal-backdrop">
-    <div class="modal-card pin-card">
-      <div class="brand-badge">CIDCO • MARKETING (COMMERCIAL)</div>
+<body class="vault-locked">
+  <!-- Full-Blur 30-Second Inactivity Privacy Lock Curtain -->
+  <div id="pinModal" class="lock-curtain" role="dialog" aria-modal="true" aria-labelledby="pinModalTitle">
+    <div class="lock-card">
+      <div class="lock-shield-icon">🛡️</div>
       <h2 id="pinModalTitle">Unlock OfficeVault AI</h2>
       <p id="pinModalSubtitle" class="muted-text">
-        Enter your 4–6 digit Session PIN to decrypt your local API key and session vault.
+        Enter your 4–6 digit Session PIN to decrypt your local vault.
       </p>
 
+      <div id="pinLockoutTimer" class="lockout-banner hidden"></div>
+      <div id="pinError" class="error-banner hidden"></div>
+
       <form id="pinForm" autocomplete="off">
-        <div class="form-group">
-          <label for="pinInput">Master Session PIN (4–6 digits)</label>
+        <label class="field-label" for="pinInput">Master Session PIN (4–6 digits)</label>
+        <input
+          id="pinInput"
+          type="password"
+          inputmode="numeric"
+          pattern="[0-9]{4,6}"
+          maxlength="6"
+          placeholder="••••"
+          required
+        />
+
+        <div id="pinSetupFields" class="hidden">
+          <label class="field-label" for="pinConfirmInput">Confirm Session PIN</label>
           <input
+            id="pinConfirmInput"
             type="password"
-            id="pinInput"
             inputmode="numeric"
             pattern="[0-9]{4,6}"
-            minlength="4"
             maxlength="6"
             placeholder="••••"
-            required
+          />
+
+          <label class="field-label" for="initialApiKeyInput">Gemini API Key (Paid Tier)</label>
+          <input
+            id="initialApiKeyInput"
+            type="password"
+            placeholder="AIzaSy..."
           />
         </div>
 
-        <div id="pinSetupFields" class="hidden">
-          <div class="form-group">
-            <label for="pinConfirmInput">Confirm PIN</label>
-            <input
-              type="password"
-              id="pinConfirmInput"
-              inputmode="numeric"
-              pattern="[0-9]{4,6}"
-              minlength="4"
-              maxlength="6"
-              placeholder="••••"
-            />
-          </div>
-          <div class="form-group">
-            <label for="initialApiKeyInput">Paid Tier Gemini API Key (Optional now, set anytime in Settings)</label>
-            <input
-              type="password"
-              id="initialApiKeyInput"
-              placeholder="AIzaSy..."
-            />
-            <small class="security-note">
-              🔒 Encrypted locally via Web Crypto PBKDF2 + AES-GCM. Use a Paid Tier API key for confidential office records.
-            </small>
-          </div>
-        </div>
-
-        <div id="pinError" class="error-banner hidden"></div>
-        <button type="submit" id="pinSubmitBtn" class="btn btn-primary btn-block">Unlock Vault</button>
+        <button type="submit" id="pinSubmitBtn" class="btn btn-primary btn-full">
+          Unlock Encrypted Vault
+        </button>
       </form>
+
+      <p class="security-footnote">
+        AES-256-GCM (600,000 PBKDF2 iterations) • Auto-locks after 30s inactivity • Zero cloud storage
+      </p>
     </div>
   </div>
 
-  <!-- Settings & Multi-PC Brain Sync Modal -->
-  <div id="settingsModal" class="modal-backdrop hidden">
-    <div class="modal-card settings-card">
+  <!-- Drag & Drop Scan Overlay -->
+  <div id="dropOverlay" class="drop-overlay hidden">
+    <div class="drop-box">
+      <div class="drop-icon">📄</div>
+      <h3>Drop Noting Photo, PDF, or .DOCX</h3>
+      <p>Processed locally in your browser memory</p>
+    </div>
+  </div>
+
+  <!-- Toast Notification Stack -->
+  <div id="toastContainer" class="toast-container"></div>
+
+  <!-- Main Application Shell (Hidden & Blurred While Locked) -->
+  <div id="appShell" class="app-shell">
+    <!-- Left Sidebar -->
+    <aside id="sidebar" class="sidebar">
+      <div class="sidebar-brand">
+        <div class="brand-badge">OV</div>
+        <div>
+          <div class="brand-title">OfficeVault AI</div>
+          <div class="brand-sub">Zero-Backend Encrypted Desk</div>
+        </div>
+      </div>
+
+      <button type="button" id="newChatBtn" class="btn btn-primary btn-full">
+        + New Tab
+      </button>
+
+      <!-- Local Office Archive Card -->
+      <section class="sidebar-card">
+        <div class="card-header-row">
+          <span class="card-label">LOCAL OFFICE ARCHIVE</span>
+          <span id="archiveModeBadge" class="status-pill pill-standalone">Standalone</span>
+        </div>
+
+        <div id="archiveDisconnectedBox">
+          <p class="card-desc">
+            Connect your local office folder via File System Access API, or draft standalone using your Encrypted Vault.
+          </p>
+          <button type="button" id="connectFolderBtn" class="btn btn-secondary btn-full">
+            📁 Connect Local Folder
+          </button>
+          <button type="button" id="reconnectFolderBtn" class="btn btn-secondary btn-full hidden">
+            ↻ Reconnect Saved Folder
+          </button>
+          <button type="button" id="deleteFolderCacheBtn" class="btn btn-danger-soft btn-full">
+            🗑️ Delete Stored Folder Index
+          </button>
+        </div>
+
+        <div id="archiveConnectedBox" class="hidden">
+          <div class="connected-folder-row">
+            <span>📂</span>
+            <strong id="connectedFolderName">Connected Folder</strong>
+          </div>
+
+          <div class="progress-meta-row">
+            <span id="indexProgressLabel">Ready</span>
+            <span id="indexPercentLabel">0%</span>
+          </div>
+          <div class="progress-track">
+            <div id="indexProgressBar" class="progress-fill" style="width: 0%"></div>
+          </div>
+
+          <div id="categoryChips" class="category-chips"></div>
+
+          <div class="btn-row-2">
+            <button type="button" id="pauseResumeIndexBtn" class="btn btn-secondary btn-xs">
+              ⏸ Pause
+            </button>
+            <button type="button" id="pickPrioritySubfolderBtn" class="btn btn-secondary btn-xs">
+              ⚡ Priority Folder
+            </button>
+          </div>
+          <button type="button" id="changeFolderBtn" class="btn btn-ghost btn-xs btn-full">
+            Switch Folder
+          </button>
+        </div>
+      </section>
+
+      <!-- Encrypted Brain & Vault Card -->
+      <section class="sidebar-card">
+        <div class="card-header-row">
+          <span class="card-label">ENCRYPTED BRAIN &amp; VAULT</span>
+          <button type="button" id="openVaultBtn" class="link-btn">Inspect</button>
+        </div>
+        <div class="vault-stats-grid">
+          <div class="stat-tile">
+            <div id="vaultCountBadge" class="stat-num">0</div>
+            <div class="stat-lbl">Finalized Drafts</div>
+          </div>
+          <div class="stat-tile">
+            <div id="ruleCountBadge" class="stat-num">0</div>
+            <div class="stat-lbl">My Custom Rules</div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Open Tabs / Sessions List -->
+      <section class="sidebar-sessions">
+        <div class="card-label">OPEN DRAFT TABS</div>
+        <div id="chatHistoryList" class="history-list"></div>
+      </section>
+
+      <!-- Footer Controls -->
+      <div class="sidebar-footer">
+        <button type="button" id="openSettingsBtn" class="btn btn-secondary btn-xs">
+          ⚙️ Settings &amp; Backup
+        </button>
+        <button type="button" id="lockVaultBtn" class="btn btn-danger-soft btn-xs">
+          🔒 Lock Now
+        </button>
+      </div>
+    </aside>
+
+    <!-- Main Workspace -->
+    <main class="main-workspace">
+      <!-- Top Workspace Tab Strip & Search -->
+      <header class="workspace-header">
+        <div class="tab-strip-row">
+          <button type="button" id="toggleSidebarBtn" class="icon-btn" title="Toggle Sidebar">
+            ☰
+          </button>
+
+          <div id="workspaceTabsBar" class="workspace-tabs-bar"></div>
+
+          <button type="button" id="inlineNewTabBtn" class="btn btn-secondary btn-xs" title="Create New Tab">
+            + New Tab
+          </button>
+
+          <button type="button" id="workspaceSearchToggleBtn" class="icon-btn" title="Search Inside Chats">
+            🔍
+          </button>
+
+          <select id="modelSelect" class="model-select" title="Select Gemini Model">
+            <option value="gemini-4-hydrogen">Gemini 4 Hydrogen (Fast &amp; Accurate)</option>
+            <option value="gemini-4-neon">Gemini 4 Neon (Deep Legal / Complex)</option>
+            <option value="gemini-4-carbon">Gemini 4 Carbon (Max Reasoning)</option>
+            <option value="gemini-3.8-flash">Gemini 3.8 Flash (Low Cost)</option>
+          </select>
+        </div>
+
+        <!-- Auto-Sorted Category Tabs -->
+        <div id="categoryFilterBar" class="category-filter-bar">
+          <button type="button" class="cat-tab active" data-category="ALL">All Tabs</button>
+          <button type="button" class="cat-tab" data-category="Office Notings">Office Notings</button>
+          <button type="button" class="cat-tab" data-category="Letters & Corrigenda">Letters &amp; Corrigenda</button>
+          <button type="button" class="cat-tab" data-category="JMD / VC Notes">JMD / VC Notes</button>
+          <button type="button" class="cat-tab" data-category="Accounts / Planning / Legal">Accounts / Planning / Legal</button>
+          <button type="button" class="cat-tab" data-category="Board Notes">Board Notes</button>
+        </div>
+
+        <!-- Expandable In-Chat Search Bar -->
+        <div id="workspaceSearchBar" class="workspace-search-bar hidden">
+          <span>🔍</span>
+          <input
+            type="text"
+            id="workspaceSearchInput"
+            placeholder="Search plot no., scheme, file no., or keyword across all tabs..."
+          />
+          <button type="button" id="clearWorkspaceSearchBtn" class="btn btn-ghost btn-xs">
+            Close
+          </button>
+        </div>
+      </header>
+
+      <!-- Messages Viewport -->
+      <div id="messagesContainer" class="messages-container">
+        <div id="welcomeScreen" class="welcome-screen">
+          <div class="welcome-shield">🛡️</div>
+          <h1>OfficeVault AI</h1>
+          <p class="welcome-sub">
+            Zero-backend encrypted drafting desk. Paste a noting photo (<code>Ctrl+V</code>), pick a specific archive file, or save approved drafts directly to your encrypted vault with zero extra API credits.
+          </p>
+
+          <div class="starter-grid">
+            <button
+              type="button"
+              class="starter-card"
+              data-prompt="Draft the next chronological office note based on the attached noting image, preserving exact File No., Subject, C/ and N/ page references, and officer hierarchy."
+            >
+              <strong>📝 Continue File Noting</strong>
+              <span>Paste a noting sheet photo (Ctrl+V) to draft the next paragraph</span>
+            </button>
+
+            <button
+              type="button"
+              class="starter-card"
+              data-prompt="Draft a concise approval note for Hon'ble JMD / VC & MD summarizing the issue, chronological facts, applicable rules, and specific approval sought."
+            >
+              <strong>🏛️ Note for JMD / VC &amp; MD</strong>
+              <span>Decision-oriented submission note with clean signature blocks</span>
+            </button>
+
+            <button
+              type="button"
+              class="starter-card"
+              data-prompt="Draft an inter-departmental note to Accounts / Planning Department specifying plot particulars, scheme details, financial/area figures, and exact action requested."
+            >
+              <strong>📊 Accounts / Planning Memo</strong>
+              <span>Inter-departmental reference preserving exact figures &amp; terms</span>
+            </button>
+
+            <button
+              type="button"
+              class="starter-card"
+              data-prompt="Draft an official letter with Reference No., Date, Subject, References, and clear operative communication."
+            >
+              <strong>✉️ Official Correspondence</strong>
+              <span>Clean formal letter ready for e-Office or .DOCX export</span>
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Composer Footer (Zero Toggle Buttons) -->
+      <footer class="composer-footer">
+        <div id="attachmentPreviewBar" class="attachment-bar hidden"></div>
+        <div id="pinnedArchiveBar" class="attachment-bar hidden"></div>
+
+        <div class="composer-box">
+          <label for="fileInput" class="icon-btn" title="Attach Noting Photo, PDF, or .DOCX">
+            📎
+          </label>
+          <input
+            type="file"
+            id="fileInput"
+            accept="image/*,.pdf,.docx"
+            multiple
+            class="hidden"
+          />
+
+          <button
+            type="button"
+            id="pickArchiveFileBtn"
+            class="btn btn-secondary btn-xs"
+            title="Pick a specific file from your local folder catalog"
+          >
+            🔍 Pick File
+          </button>
+
+          <textarea
+            id="promptInput"
+            rows="1"
+            placeholder="Paste noting photo (Ctrl+V), describe your note/letter, or paste an approved draft and click 'Save as Finalized Draft'..."
+          ></textarea>
+
+          <button
+            type="button"
+            id="quickSaveDraftBtn"
+            class="btn btn-secondary btn-xs"
+            title="Save text directly to your encrypted Finalized Vault (0 API credits)"
+          >
+            ⭐ Save as Finalized Draft
+          </button>
+
+          <button type="button" id="sendBtn" class="btn btn-primary btn-xs">
+            Send ➤
+          </button>
+        </div>
+      </footer>
+    </main>
+  </div>
+
+  <!-- Quick-Label Save as Finalized Draft Modal (0 API Credits) -->
+  <div id="quickSaveModal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+    <div class="modal-card modal-sm">
       <div class="modal-header">
-        <h3>OfficeVault Settings &amp; Multi-PC Brain Sync</h3>
+        <h3>⭐ Save as Finalized Draft (0 API Credits)</h3>
+        <button type="button" class="icon-btn" data-close-modal="quickSaveModal">✕</button>
+      </div>
+      <div class="modal-body">
+        <p class="muted-text">
+          Stored strictly in your local AES-256-GCM encrypted vault as a high-priority template. Uses zero Gemini API credits.
+        </p>
+
+        <label class="field-label" for="quickSaveTitleInput">Template Label / Title</label>
+        <input
+          type="text"
+          id="quickSaveTitleInput"
+          placeholder="e.g., Area Decrease Refund Note - Accounts"
+        />
+
+        <label class="field-label" for="quickSaveCategorySelect">Departmental Tab Category</label>
+        <select id="quickSaveCategorySelect">
+          <option value="Office Notings">Office Notings</option>
+          <option value="Letters & Corrigenda">Letters &amp; Corrigenda</option>
+          <option value="JMD / VC Notes">JMD / VC Notes</option>
+          <option value="Accounts / Planning / Legal">Accounts / Planning / Legal</option>
+          <option value="Board Notes">Board Notes</option>
+        </select>
+
+        <label class="field-label">Draft Preview</label>
+        <div id="quickSavePreviewText" class="preview-box"></div>
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="btn btn-ghost" data-close-modal="quickSaveModal">Cancel</button>
+        <button type="button" id="confirmQuickSaveBtn" class="btn btn-primary">
+          Save to Encrypted Vault
+        </button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Manual Archive File Picker Modal -->
+  <div id="archivePickerModal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3>🔍 Pick Specific File from Local Archive</h3>
+        <button type="button" class="icon-btn" data-close-modal="archivePickerModal">✕</button>
+      </div>
+      <div class="modal-body">
+        <input
+          type="text"
+          id="archiveSearchInput"
+          placeholder="Type plot number, party name, scheme, or filename..."
+        />
+        <div id="archivePickerStats" class="muted-text" style="margin: 8px 0; font-size: 12px;"></div>
+        <div id="archivePickerList" class="picker-list"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Encrypted Brain & Vault Inspector Modal -->
+  <div id="vaultModal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+    <div class="modal-card modal-lg">
+      <div class="modal-header">
+        <h3>🧠 Encrypted Brain &amp; Finalized Vault</h3>
+        <button type="button" class="icon-btn" data-close-modal="vaultModal">✕</button>
+      </div>
+
+      <div class="modal-tabs">
+        <button type="button" class="tab-btn active" data-tab="tabFinalizedVault">
+          ⭐ Finalized Drafts (<span id="tabFinalizedCount">0</span>)
+        </button>
+        <button type="button" class="tab-btn" data-tab="tabCustomRules">
+          📜 My Rules &amp; Circulars (<span id="tabRulesCount">0</span>)
+        </button>
+        <button type="button" class="tab-btn" data-tab="tabFormatGuide">
+          📐 Base Formatting Rules
+        </button>
+      </div>
+
+      <div class="modal-body">
+        <!-- Tab 1: Finalized Drafts -->
+        <div id="tabFinalizedVault" class="tab-panel">
+          <div class="panel-top-row">
+            <span class="muted-text">High-priority approved templates stored locally in AES-256-GCM encryption.</span>
+            <button type="button" id="addManualReferenceBtn" class="btn btn-primary btn-xs">
+              + Add Finalized Draft
+            </button>
+          </div>
+
+          <div id="manualRefForm" class="inline-form hidden">
+            <input type="text" id="manualRefTitle" placeholder="Template Title (e.g., H1 Bidder LOA Note)" />
+            <select id="manualRefCategory">
+              <option value="Office Notings">Office Notings</option>
+              <option value="Letters & Corrigenda">Letters &amp; Corrigenda</option>
+              <option value="JMD / VC Notes">JMD / VC Notes</option>
+              <option value="Accounts / Planning / Legal">Accounts / Planning / Legal</option>
+              <option value="Board Notes">Board Notes</option>
+            </select>
+            <textarea id="manualRefContent" rows="6" placeholder="Paste your finalized note or letter here..."></textarea>
+            <div class="btn-row-end">
+              <button type="button" id="cancelManualRefBtn" class="btn btn-ghost btn-xs">Cancel</button>
+              <button type="button" id="saveManualRefBtn" class="btn btn-primary btn-xs">Save Draft</button>
+            </div>
+          </div>
+
+          <div id="finalizedList" class="vault-list"></div>
+        </div>
+
+        <!-- Tab 2: User-Fed Rules & Circulars (Zero Hardcoded Secrets on GitHub) -->
+        <div id="tabCustomRules" class="tab-panel hidden">
+          <div class="panel-top-row">
+            <span class="muted-text">Add your department's internal circulars, BR numbers, designations, or phrasing rules privately here.</span>
+            <button type="button" id="addCustomRuleBtn" class="btn btn-primary btn-xs">
+              + Add Rule / Circular
+            </button>
+          </div>
+
+          <div id="customRuleForm" class="inline-form hidden">
+            <select id="customRuleType">
+              <option value="Policy / Circular / BR">Policy / Circular / BR</option>
+              <option value="Officer Designation / Hierarchy">Officer Designation / Hierarchy</option>
+              <option value="Mandatory Phrasing / Legal Clause">Mandatory Phrasing / Legal Clause</option>
+              <option value="Departmental Jurisdiction">Departmental Jurisdiction</option>
+            </select>
+            <textarea
+              id="customRuleText"
+              rows="3"
+              placeholder="Enter rule, circular reference, or officer designation instruction..."
+            ></textarea>
+            <div class="btn-row-end">
+              <button type="button" id="cancelCustomRuleBtn" class="btn btn-ghost btn-xs">Cancel</button>
+              <button type="button" id="saveCustomRuleBtn" class="btn btn-primary btn-xs">Save Rule</button>
+            </div>
+          </div>
+
+          <div id="customRulesList" class="vault-list"></div>
+        </div>
+
+        <!-- Tab 3: Generic Base Formatting Rules -->
+        <div id="tabFormatGuide" class="tab-panel hidden">
+          <pre id="formatGuidePreview" class="code-preview"></pre>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Settings & Encrypted Backup Modal -->
+  <div id="settingsModal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3>⚙️ Security Settings &amp; Brain Backup</h3>
         <button type="button" class="icon-btn" data-close-modal="settingsModal">✕</button>
       </div>
       <div class="modal-body">
-        <div class="notice-box warning-notice">
-          <strong>Confidentiality Notice:</strong> Always use a <strong>Paid Tier Gemini API Key</strong> (never Free Tier) for CIDCO office files. Requests run statelessly with caching disabled, keeping your 93.5 GB archive 100% on your local drive.
+        <label class="field-label" for="settingsApiKey">Gemini API Key (Encrypted with PIN)</label>
+        <input type="password" id="settingsApiKey" placeholder="AIzaSy..." />
+
+        <label class="field-label" for="settingsPriorityFolder">Priority Subfolder Keyword (Optional)</label>
+        <div class="btn-row-2">
+          <input type="text" id="settingsPriorityFolder" placeholder="e.g., Commercial/2026" />
+          <button type="button" id="applyPriorityFolderBtn" class="btn btn-secondary btn-xs">Apply</button>
         </div>
 
-        <div class="form-group">
-          <label for="settingsApiKey">Gemini API Key (Encrypted in Local Vault)</label>
-          <input type="password" id="settingsApiKey" placeholder="AIzaSy..." />
-        </div>
+        <label class="field-label" for="settingsCustomPii">Additional Sensitive Terms to Auto-Mask (Comma-separated)</label>
+        <input
+          type="text"
+          id="settingsCustomPii"
+          placeholder="e.g., Applicant Name, Confidential File Ref"
+        />
 
-        <div class="form-row">
-          <div class="form-group">
-            <label for="settingsAutoLock">Auto-Lock Idle Timeout</label>
-            <select id="settingsAutoLock">
-              <option value="5">5 Minutes</option>
-              <option value="15" selected>15 Minutes</option>
-              <option value="30">30 Minutes</option>
-              <option value="60">60 Minutes</option>
-              <option value="0">Disabled</option>
-            </select>
-          </div>
-          <div class="form-group">
-            <label for="settingsPriorityFolder">Priority Subfolder Filter (Optional)</label>
-            <div class="inline-input-group">
-              <input type="text" id="settingsPriorityFolder" placeholder="e.g., Commercial/2025 or Board Notes" />
-              <button type="button" id="applyPriorityFolderBtn" class="btn btn-secondary">Apply</button>
-            </div>
-          </div>
-        </div>
-
-        <div class="form-group">
-          <label for="settingsCustomPii">Custom PII Masking Dictionary (comma-separated sensitive names/terms)</label>
-          <textarea id="settingsCustomPii" rows="2" placeholder="e.g., Ramesh Kulkarni, Flat 402 Sai Krupa"></textarea>
+        <div class="security-box">
+          <strong>Active Security Protections:</strong>
+          <ul>
+            <li>Full AES-256-GCM encryption for API key, tabs, Finalized Drafts &amp; rules</li>
+            <li>Automatic full-blur screen lock after 30 seconds of inactivity</li>
+            <li>Always-on local PII scrubber (Aadhaar, PAN, Mobile, Email, Custom terms)</li>
+          </ul>
         </div>
 
         <hr class="divider" />
-
-        <div class="brain-sync-section">
-          <h4>Multi-PC Brain Sync (Zero-Archive Transfer)</h4>
-          <p class="muted-text">
-            Export your <strong>Finalized Reference Vault</strong> and <strong>Dynamic Learned Amendments</strong> as a compact <code>.json</code> file to use on another PC or at home without copying the 93.5 GB archive.
-          </p>
-          <div class="btn-row">
-            <button type="button" id="exportBrainBtn" class="btn btn-secondary">⬇ Export Brain (.json)</button>
-            <label class="btn btn-secondary file-label-btn">
-              ⬆ Import Brain (.json)
-              <input type="file" id="importBrainInput" accept=".json,application/json" hidden />
-            </label>
-          </div>
+        <label class="field-label">Portable Brain Backup (Finalized Drafts &amp; Custom Rules)</label>
+        <div class="btn-row-2">
+          <button type="button" id="exportBrainBtn" class="btn btn-secondary">
+            ⬇️ Export Brain (.json)
+          </button>
+          <label for="importBrainInput" class="btn btn-secondary" style="text-align: center; cursor: pointer;">
+            ⬆️ Import Brain (.json)
+          </label>
+          <input type="file" id="importBrainInput" accept=".json" class="hidden" />
         </div>
       </div>
       <div class="modal-footer">
@@ -142,245 +535,5 @@
       </div>
     </div>
   </div>
-
-  <!-- Vault & Learned Rules Inspector Modal -->
-  <div id="vaultModal" class="modal-backdrop hidden">
-    <div class="modal-card vault-card">
-      <div class="modal-header">
-        <h3>CIDCO Rulebook, Finalized Vault &amp; Learned Amendments</h3>
-        <button type="button" class="icon-btn" data-close-modal="vaultModal">✕</button>
-      </div>
-      <div class="modal-body">
-        <div class="tabs-bar">
-          <button type="button" class="tab-btn active" data-tab="tabFinalized">
-            Finalized Reference Vault (<span id="tabFinalizedCount">0</span>)
-          </button>
-          <button type="button" class="tab-btn" data-tab="tabAmendments">
-            Dynamic Learned Amendments (<span id="tabAmendmentsCount">0</span>)
-          </button>
-          <button type="button" class="tab-btn" data-tab="tabRulebook">
-            Pre-Seeded CIDCO Rulebook
-          </button>
-        </div>
-
-        <div id="tabFinalized" class="tab-panel active">
-          <div class="vault-add-bar">
-            <button type="button" id="addManualReferenceBtn" class="btn btn-primary btn-sm">
-              + Add Finalized Note / Letter Template
-            </button>
-          </div>
-          <div id="manualRefForm" class="manual-ref-form hidden">
-            <input type="text" id="manualRefTitle" placeholder="Title (e.g., Area Decrease Refund Note to Accounts - Scheme 42)" />
-            <select id="manualRefCategory">
-              <option value="Office Notings">Office Notings</option>
-              <option value="Board Notes">Board Notes</option>
-              <option value="Approvals">Approvals</option>
-              <option value="Letters & Corrigenda">Letters &amp; Corrigenda</option>
-              <option value="Accounts / Planning / Legal">Accounts / Planning / Legal</option>
-              <option value="Marathi/Hindi Notings">Marathi/Hindi Notings</option>
-              <option value="Agreements & RTI">Agreements &amp; RTI</option>
-            </select>
-            <textarea id="manualRefContent" rows="5" placeholder="Paste exact finalized CIDCO text here..."></textarea>
-            <div class="btn-row">
-              <button type="button" id="saveManualRefBtn" class="btn btn-primary btn-sm">Save to Vault</button>
-              <button type="button" id="cancelManualRefBtn" class="btn btn-ghost btn-sm">Cancel</button>
-            </div>
-          </div>
-          <div id="finalizedList" class="vault-list"></div>
-        </div>
-
-        <div id="tabAmendments" class="tab-panel hidden">
-          <p class="muted-text">
-            Automatically extracted via <code>gemini-3.5-flash-lite</code> whenever you save finalized notes or refine drafts.
-          </p>
-          <div id="amendmentsList" class="vault-list"></div>
-        </div>
-
-        <div id="tabRulebook" class="tab-panel hidden">
-          <pre id="rulebookPreview" class="rulebook-pre"></pre>
-        </div>
-      </div>
-    </div>
-  </div>
-
-  <!-- Main Application Layout -->
-  <div class="app-shell">
-    <!-- Left Sidebar -->
-    <aside id="sidebar" class="sidebar">
-      <div class="sidebar-header">
-        <div class="logo-wrap">
-          <div class="logo-mark">OV</div>
-          <div>
-            <div class="logo-title">OfficeVault AI</div>
-            <div class="logo-sub">CIDCO Marketing (Commercial)</div>
-          </div>
-        </div>
-        <button type="button" id="newChatBtn" class="btn btn-primary btn-block">+ New Noting / Draft</button>
-      </div>
-
-      <!-- Local 93.5 GB Archive Connection Panel -->
-      <div class="sidebar-section archive-panel">
-        <div class="section-label-row">
-          <span class="section-label">LOCAL OFFICE ARCHIVE</span>
-          <span id="archiveModeBadge" class="status-pill pill-standalone">Standalone</span>
-        </div>
-
-        <div id="archiveDisconnectedBox">
-          <p class="tiny-text">
-            Connect <code>Latest Office data</code> (~93.5 GB) via File System Access API, or draft standalone using the CIDCO Rulebook &amp; Vault.
-          </p>
-          <button type="button" id="connectFolderBtn" class="btn btn-secondary btn-block btn-sm">
-            📁 Connect Local Folder
-          </button>
-          <button type="button" id="reconnectFolderBtn" class="btn btn-ghost btn-block btn-sm hidden">
-            ↻ Reconnect Saved Folder
-          </button>
-        </div>
-
-        <div id="archiveConnectedBox" class="hidden">
-          <div class="folder-name-row">
-            <span id="connectedFolderName" class="folder-name" title="">Latest Office data</span>
-            <button type="button" id="changeFolderBtn" class="link-btn" title="Switch Folder">Change</button>
-          </div>
-
-          <div class="progress-stats">
-            <span id="indexProgressLabel">Scanning folder tree...</span>
-            <span id="indexPercentLabel">0%</span>
-          </div>
-          <div class="progress-track">
-            <div id="indexProgressBar" class="progress-fill" style="width: 0%"></div>
-          </div>
-
-          <div class="indexer-controls">
-            <button type="button" id="pauseResumeIndexBtn" class="btn btn-ghost btn-xs">⏸ Pause</button>
-            <button type="button" id="pickPrioritySubfolderBtn" class="btn btn-ghost btn-xs">🎯 Priority Folder</button>
-          </div>
-          <div id="categoryChips" class="category-chips"></div>
-        </div>
-      </div>
-
-      <!-- CIDCO Brain & Vault Summary -->
-      <div class="sidebar-section brain-panel">
-        <div class="section-label-row">
-          <span class="section-label">CIDCO BRAIN &amp; VAULT</span>
-          <button type="button" id="openVaultBtn" class="link-btn">Inspect</button>
-        </div>
-        <div class="brain-metrics">
-          <div class="metric-box">
-            <span id="vaultCountBadge" class="metric-val">0</span>
-            <span class="metric-lbl">Finalized Vault</span>
-          </div>
-          <div class="metric-box">
-            <span id="amendmentCountBadge" class="metric-val">0</span>
-            <span class="metric-lbl">Learned Rules</span>
-          </div>
-        </div>
-      </div>
-
-      <!-- Chat History -->
-      <div class="sidebar-section history-section">
-        <div class="section-label">RECENT DRAFTING SESSIONS</div>
-        <div id="chatHistoryList" class="chat-history-list"></div>
-      </div>
-    </aside>
-
-    <!-- Main Chat Area -->
-    <main class="main-workspace">
-      <header class="topbar">
-        <div class="topbar-left">
-          <button type="button" id="toggleSidebarBtn" class="icon-btn" title="Toggle Sidebar">☰</button>
-          <div class="model-select-wrap">
-            <label for="modelSelect" class="sr-only">Model</label>
-            <select id="modelSelect" class="model-select" title="Select Gemini Model">
-              <option value="gemini-3.8-flash" selected>Gemini 3.8 Flash (Default • Vision + Drafting)</option>
-              <option value="gemini-4-hydrogen">Gemini 4 Hydrogen (Complex Board / Legal)</option>
-              <option value="gemini-4-neon">Gemini 4 Neon (High-Precision Reasoning)</option>
-            </select>
-          </div>
-        </div>
-
-        <div class="topbar-right">
-          <button type="button" id="piiToggleBtn" class="pill-toggle active" title="Toggle Local PII Masking Shield">
-            🛡️ PII Shield: <strong id="piiStatusText">ON</strong>
-          </button>
-          <button type="button" id="openSettingsBtn" class="btn btn-ghost btn-sm" title="API Key & Brain Sync">
-            ⚙️ Settings
-          </button>
-          <button type="button" id="lockVaultBtn" class="btn btn-danger-soft btn-sm" title="Lock Session Vault">
-            🔒 Lock
-          </button>
-        </div>
-      </header>
-
-      <!-- Messages Viewport -->
-      <div id="messagesContainer" class="messages-container">
-        <div id="welcomeScreen" class="welcome-screen">
-          <div class="welcome-badge">CIDCO MARKETING (COMMERCIAL) • ZERO-BACKEND RAG</div>
-          <h1>Continue the Noting Chain or Draft from Precedent</h1>
-          <p class="welcome-desc">
-            Paste a noting photo with <kbd>Ctrl+V</kbd>, upload a scanned sheet in English/Marathi/Hindi, or describe the Office Note, Board Note, Accounts Refund Note, or CIDCO Letter you need.
-          </p>
-
-          <div class="starter-grid">
-            <button type="button" class="starter-card" data-prompt="Continue the noting chain from this attached noting sheet. Extract the File No., Subject, C/ and N/ page references, and the last officer's remarks, then draft the exact next chronological Office Note for MM (Commercial).">
-              <span class="starter-title">📸 Photo-to-Next-Noting</span>
-              <span class="starter-sub">Paste noting scan (Ctrl+V) to draft exact chronological continuation</span>
-            </button>
-
-            <button type="button" class="starter-card" data-prompt="Draft a concise, decision-oriented Office Note to Hon. JMD (Dr. Raja Dayanidhi, IAS) seeking approval for issuance of Letter of Allotment (LOA) to the H1 bidder under e-Tender-cum-e-Auction governed by NMDLR-2008.">
-              <span class="starter-title">🏛️ Note to Hon. JMD</span>
-              <span class="starter-sub">Decision-oriented Issue → Background → Rules → Approval format</span>
-            </button>
-
-            <button type="button" class="starter-card" data-prompt="Draft an Office Note to the Accounts Department regarding refund of Area Decrease Refund Amount due to reduction in plot area upon Planning demarcation, specifying scheme number, plot details, amount, and competent authority.">
-              <span class="starter-title">💰 Accounts Refund Note</span>
-              <span class="starter-sub">Retains exact 'Area Decrease Refund Amount' &amp; MTS-I routing</span>
-            </button>
-
-            <button type="button" class="starter-card" data-prompt="Draft a formal CIDCO Letter (Ref: CIDCO/MM(Commercial)/2026/____) to an allottee communicating conditional acceptance subject to NMDLR-2008 and without creating any precedent.">
-              <span class="starter-title">✉️ Official CIDCO Letter</span>
-              <span class="starter-sub">Prescribed 2026 header, numbered references &amp; legal safeguards</span>
-            </button>
-          </div>
-        </div>
-      </div>
-
-      <!-- Composer Area -->
-      <footer class="composer-footer">
-        <div id="attachmentPreviewBar" class="attachment-preview-bar hidden"></div>
-
-        <div class="composer-box">
-          <label class="attach-btn" title="Attach Noting Image, Scan, PDF, or .DOCX">
-            📎
-            <input type="file" id="fileInput" accept="image/*,.pdf,.docx" multiple hidden />
-          </label>
-
-          <textarea
-            id="promptInput"
-            rows="1"
-            placeholder="Paste noting photo (Ctrl+V), or describe the CIDCO note/letter to draft... (Say 'for future reference' to save finalized drafts)"
-          ></textarea>
-
-          <button type="button" id="sendBtn" class="send-btn" title="Generate Draft (Enter)">
-            ➤
-          </button>
-        </div>
-
-        <div class="composer-hint">
-          <span>Tip: Press <kbd>Ctrl+V</kbd> anywhere to paste a WhatsApp Web noting photo • All drafting rules &amp; 12-point CIDCO QC run automatically</span>
-        </div>
-      </footer>
-    </main>
-  </div>
-
-  <!-- Toast Notification Container -->
-  <div id="toastContainer" class="toast-container"></div>
-
-  <!-- Application Scripts (Relative Paths Only for GitHub Pages) -->
-  <script src="./crypto-vault.js"></script>
-  <script src="./cidco-brain.js"></script>
-  <script src="./rag-engine.js"></script>
-  <script src="./docx-slot-filler.js"></script>
-  <script src="./app.js"></script>
 </body>
 </html>
