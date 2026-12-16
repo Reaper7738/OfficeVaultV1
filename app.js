@@ -1,25 +1,88 @@
 /**
  * app.js
- * Main UI Controller for OfficeVault AI (CIDCO Marketing Commercial).
- * Handles Ctrl+V clipboard image capture, drag-and-drop scans, "Save as Finalized Reference"
- * continuous learning workflow, chat sessions, .docx template downloads, and UI bindings.
+ * Main UI Controller for OfficeVault AI:
+ * - Multi-tab workspace with "+ New Tab", auto-category routing, and in-chat 🔍 search
+ * - Zero toggle buttons anywhere in the UI
+ * - Quick-Label "⭐ Save as Finalized Draft" (0 API credits)
+ * - Manual "🔍 Pick File" modal for local archive files
+ * - Auto-sanitization of stray LaTeX spacing ($$\text{ }$$) + clean official document layout
+ * - XSS-safe Markdown rendering and full encrypted session persistence
  */
 
 (function () {
   'use strict';
 
-  const SESSIONS_STORAGE_KEY = 'officevault_chat_sessions_v1';
-
   const state = {
-    sessions: [],
     activeSessionId: null,
-    pendingAttachments: [], // [{ name, mimeType, base64, previewUrl, extractedText }]
+    activeCategoryFilter: 'ALL',
+    searchQuery: '',
+    pendingAttachments: [],
+    pinnedArchiveFiles: [], // [{ path, name, ext, category }]
+    quickSaveDraftSourceText: '',
     isGenerating: false,
     isIndexPaused: false
   };
 
-  // DOM Helpers
   const $ = (id) => document.getElementById(id);
+
+  function escapeHtml(str) {
+    return String(str || '')
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+  }
+
+  /**
+   * Strips any stray LaTeX spacing artifacts (e.g., $$\text{ }$$) and normalizes
+   * blank lines so screen output, clipboard copy, and .DOCX export stay clean.
+   */
+  function sanitizeOfficialDraftText(rawText) {
+    if (!rawText) return '';
+    return rawText
+      .replace(/\$\$\s*\\text\{[^}]*\}\s*\$\$/g, '\n\n')
+      .replace(/\$\$\s*\\quad\s*\$\$/g, '\n\n')
+      .replace(/\$\$\s*\$\$/g, '\n\n')
+      .replace(/\\text\{\s*\}/g, '')
+      .replace(/\n{4,}/g, '\n\n\n')
+      .trim();
+  }
+
+  function detectDocumentCategory(text) {
+    const t = String(text || '').toLowerCase();
+    if (/\b(board|agenda|resolution|\bbr\b)\b/.test(t)) return 'Board Notes';
+    if (/\b(jmd|vc\s*&\s*md|vc\s+and\s+md|hon'ble\s+vc|hon'ble\s+jmd)\b/.test(t)) {
+      return 'JMD / VC Notes';
+    }
+    if (/\b(account|accounts|refund|emd|planning|demarcation|superimposition|legal|writ|affidavit)\b/.test(t)) {
+      return 'Accounts / Planning / Legal';
+    }
+    if (/\b(letter|corrigendum|yours faithfully|sir\/madam|to,)\b/.test(t)) {
+      return 'Letters & Corrigenda';
+    }
+    return 'Office Notings';
+  }
+
+  /**
+   * XSS-safe Markdown-to-HTML renderer with built-in fallback if external marked CDN is unavailable.
+   */
+  function renderSafeMarkdownHtml(cleanText) {
+    const escaped = escapeHtml(cleanText);
+    if (typeof marked !== 'undefined') {
+      marked.setOptions({ breaks: true, gfm: true });
+      return marked.parse(escaped);
+    }
+
+    return escaped
+      .replace(/^### (.*)$/gm, '<h3>$1</h3>')
+      .replace(/^## (.*)$/gm, '<h2>$1</h2>')
+      .replace(/^# (.*)$/gm, '<h1>$1</h1>')
+      .replace(/\*\*(.*?)\*\*/g, '<strong>$1</strong>')
+      .replace(/\*(.*?)\*/g, '<em>$1</em>')
+      .replace(/&lt;br\s*\/?&gt;/gi, '<br>')
+      .replace(/\n/g, '<br>');
+  }
 
   function showToast(message, type = 'success') {
     const container = $('toastContainer');
@@ -30,100 +93,139 @@
     setTimeout(() => {
       el.style.opacity = '0';
       setTimeout(() => el.remove(), 250);
-    }, 3600);
+    }, 3400);
   }
 
-  function loadSessions() {
-    try {
-      const raw = localStorage.getItem(SESSIONS_STORAGE_KEY);
-      state.sessions = raw ? JSON.parse(raw) : [];
-    } catch (_) {
-      state.sessions = [];
-    }
-    if (state.sessions.length === 0) {
-      createNewSession(false);
-    } else {
-      state.activeSessionId = state.sessions[0].id;
-    }
-  }
-
-  function saveSessions() {
-    // Persist text + metadata (strip large base64 blobs from localStorage quota)
-    const sanitized = state.sessions.map((sess) => ({
-      ...sess,
-      messages: sess.messages.map((m) => ({
-        ...m,
-        images: (m.images || []).map((img) => ({ name: img.name, mimeType: img.mimeType }))
-      }))
-    }));
-    try {
-      localStorage.setItem(SESSIONS_STORAGE_KEY, JSON.stringify(sanitized.slice(0, 30)));
-    } catch (_) {}
+  function getSessions() {
+    return window.OfficeCryptoVault.vaultData.sessions || [];
   }
 
   function getActiveSession() {
-    return state.sessions.find((s) => s.id === state.activeSessionId) || state.sessions[0];
+    const sessions = getSessions();
+    return sessions.find((s) => s.id === state.activeSessionId) || sessions[0] || null;
   }
 
-  function createNewSession(render = true) {
+  async function createNewTab(render = true, initialCategory = 'Office Notings') {
     const sess = {
-      id: 'sess_' + Date.now(),
-      title: 'New CIDCO Noting / Draft',
+      id: 'tab_' + Date.now() + '_' + Math.random().toString(36).slice(2, 5),
+      title: 'New Draft Tab',
+      category: initialCategory,
       updatedAt: new Date().toISOString(),
       messages: []
     };
-    state.sessions.unshift(sess);
+    window.OfficeCryptoVault.vaultData.sessions.unshift(sess);
     state.activeSessionId = sess.id;
-    saveSessions();
+    state.pinnedArchiveFiles = [];
+    renderPinnedArchiveBar();
+    await window.OfficeCryptoVault.persistVaultData();
+
     if (render) {
-      renderSidebarHistory();
+      renderWorkspaceTabsAndSidebar();
       renderMessages();
+    }
+    return sess;
+  }
+
+  function setCategoryFilter(category) {
+    state.activeCategoryFilter = category;
+    document.querySelectorAll('.cat-tab').forEach((btn) => {
+      btn.classList.toggle('active', btn.getAttribute('data-category') === category);
+    });
+    renderWorkspaceTabsAndSidebar();
+  }
+
+  function getFilteredSessions() {
+    const q = state.searchQuery.toLowerCase().trim();
+    return getSessions().filter((s) => {
+      const catMatch =
+        state.activeCategoryFilter === 'ALL' || s.category === state.activeCategoryFilter;
+      if (!catMatch) return false;
+      if (!q) return true;
+      if ((s.title || '').toLowerCase().includes(q)) return true;
+      return (s.messages || []).some((m) => (m.text || '').toLowerCase().includes(q));
+    });
+  }
+
+  function renderWorkspaceTabsAndSidebar() {
+    const tabsBar = $('workspaceTabsBar');
+    const sideList = $('chatHistoryList');
+    tabsBar.innerHTML = '';
+    sideList.innerHTML = '';
+
+    const visibleSessions = getFilteredSessions();
+
+    for (const sess of visibleSessions) {
+      // Top horizontal workspace tab
+      const tab = document.createElement('div');
+      tab.className = `ws-tab ${sess.id === state.activeSessionId ? 'active' : ''}`;
+      tab.title = `${sess.title} [${sess.category}]`;
+
+      const titleEl = document.createElement('span');
+      titleEl.className = 'ws-tab-title';
+      titleEl.textContent = sess.title;
+
+      const closeBtn = document.createElement('button');
+      closeBtn.type = 'button';
+      closeBtn.className = 'ws-tab-close';
+      closeBtn.textContent = '✕';
+      closeBtn.onclick = async (e) => {
+        e.stopPropagation();
+        await closeTabById(sess.id);
+      };
+
+      tab.appendChild(titleEl);
+      tab.appendChild(closeBtn);
+      tab.onclick = () => {
+        state.activeSessionId = sess.id;
+        renderWorkspaceTabsAndSidebar();
+        renderMessages();
+      };
+      tabsBar.appendChild(tab);
+
+      // Left sidebar session row
+      const sideItem = document.createElement('div');
+      sideItem.className = `history-item ${sess.id === state.activeSessionId ? 'active' : ''}`;
+
+      const sideTitle = document.createElement('span');
+      sideTitle.className = 'history-title';
+      sideTitle.textContent = `${sess.title}`;
+
+      const sideDel = document.createElement('button');
+      sideDel.type = 'button';
+      sideDel.className = 'history-del';
+      sideDel.textContent = '✕';
+      sideDel.onclick = async (e) => {
+        e.stopPropagation();
+        await closeTabById(sess.id);
+      };
+
+      sideItem.appendChild(sideTitle);
+      sideItem.appendChild(sideDel);
+      sideItem.onclick = () => {
+        state.activeSessionId = sess.id;
+        renderWorkspaceTabsAndSidebar();
+        renderMessages();
+      };
+      sideList.appendChild(sideItem);
     }
   }
 
-  function renderSidebarHistory() {
-    const list = $('chatHistoryList');
-    list.innerHTML = '';
-
-    for (const sess of state.sessions) {
-      const item = document.createElement('div');
-      item.className = `history-item ${sess.id === state.activeSessionId ? 'active' : ''}`;
-
-      const titleSpan = document.createElement('span');
-      titleSpan.className = 'history-title';
-      titleSpan.textContent = sess.title;
-
-      const delBtn = document.createElement('button');
-      delBtn.className = 'history-del';
-      delBtn.textContent = '✕';
-      delBtn.title = 'Delete Session';
-      delBtn.onclick = (e) => {
-        e.stopPropagation();
-        state.sessions = state.sessions.filter((s) => s.id !== sess.id);
-        if (state.sessions.length === 0) createNewSession(false);
-        else if (state.activeSessionId === sess.id) state.activeSessionId = state.sessions[0].id;
-        saveSessions();
-        renderSidebarHistory();
-        renderMessages();
-      };
-
-      item.appendChild(titleSpan);
-      item.appendChild(delBtn);
-      item.onclick = () => {
-        state.activeSessionId = sess.id;
-        renderSidebarHistory();
-        renderMessages();
-      };
-
-      list.appendChild(item);
+  async function closeTabById(id) {
+    window.OfficeCryptoVault.vaultData.sessions = getSessions().filter((s) => s.id !== id);
+    if (getSessions().length === 0) {
+      await createNewTab(false);
+    } else if (state.activeSessionId === id) {
+      state.activeSessionId = getSessions()[0].id;
     }
+    await window.OfficeCryptoVault.persistVaultData();
+    renderWorkspaceTabsAndSidebar();
+    renderMessages();
   }
 
   function renderMessages() {
     const container = $('messagesContainer');
     const session = getActiveSession();
 
-    // Clear existing message rows while keeping welcomeScreen node
     Array.from(container.querySelectorAll('.msg-row')).forEach((el) => el.remove());
 
     if (!session || session.messages.length === 0) {
@@ -134,8 +236,7 @@
     $('welcomeScreen').classList.add('hidden');
 
     for (const msg of session.messages) {
-      const row = buildMessageRowElement(msg);
-      container.appendChild(row);
+      container.appendChild(buildMessageRowElement(msg));
     }
 
     container.scrollTop = container.scrollHeight;
@@ -147,13 +248,14 @@
 
     const meta = document.createElement('div');
     meta.className = 'msg-meta';
+    const timeStr = new Date(msg.timestamp).toLocaleTimeString([], {
+      hour: '2-digit',
+      minute: '2-digit'
+    });
     meta.textContent =
       msg.role === 'user'
-        ? `Officer • ${new Date(msg.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`
-        : `OfficeVault AI (${msg.model || 'CIDCO Rulebook'}) • ${new Date(msg.timestamp).toLocaleTimeString([], {
-            hour: '2-digit',
-            minute: '2-digit'
-          })}`;
+        ? `Officer • ${timeStr}`
+        : `OfficeVault AI (${msg.model || 'Encrypted Vault'}) • ${timeStr}`;
     row.appendChild(meta);
 
     const bubble = document.createElement('div');
@@ -179,23 +281,34 @@
       bubble.appendChild(attWrap);
     }
 
+    const cleanedText =
+      msg.role === 'assistant' ? sanitizeOfficialDraftText(msg.text || '') : msg.text || '';
+
     const contentDiv = document.createElement('div');
-    contentDiv.className = msg.role === 'assistant' ? 'markdown-body' : '';
-    if (msg.role === 'assistant' && typeof marked !== 'undefined') {
-      contentDiv.innerHTML = marked.parse(msg.text || '');
+    if (msg.role === 'assistant') {
+      contentDiv.className = 'official-sheet';
+      contentDiv.innerHTML = renderSafeMarkdownHtml(cleanedText);
+
+      contentDiv.querySelectorAll('br').forEach((br) => {
+        const prev = br.previousSibling;
+        if (prev && prev.nodeName === 'BR') {
+          const spacer = document.createElement('div');
+          spacer.className = 'sig-spacer';
+          br.replaceWith(spacer);
+        }
+      });
     } else {
-      contentDiv.textContent = msg.text || '';
+      contentDiv.textContent = cleanedText;
     }
     bubble.appendChild(contentDiv);
 
-    // Retrieved Precedents Drawer on Assistant Drafts
     if (msg.role === 'assistant' && Array.isArray(msg.precedents) && msg.precedents.length > 0) {
       const precBox = document.createElement('div');
       precBox.className = 'precedents-box';
 
       const precHead = document.createElement('div');
       precHead.className = 'precedents-header';
-      precHead.textContent = `RETRIEVED CIDCO PRECEDENTS (${msg.precedents.length} MATCHED):`;
+      precHead.textContent = `RETRIEVED HIGH-CONFIDENCE PRECEDENTS (${msg.precedents.length} MAX 3):`;
       precBox.appendChild(precHead);
 
       const precList = document.createElement('div');
@@ -221,52 +334,66 @@
       bubble.appendChild(precBox);
     }
 
-    // Action Bar (Copy Clean Text, Download .DOCX, Save as Finalized Reference)
-    if (msg.role === 'assistant' && msg.text) {
+    if (cleanedText && cleanedText.length > 20) {
       const actions = document.createElement('div');
       actions.className = 'msg-actions';
 
-      const copyBtn = document.createElement('button');
-      copyBtn.className = 'btn btn-secondary btn-xs';
-      copyBtn.textContent = '📋 Copy Clean Text';
-      copyBtn.onclick = async () => {
-        const clean = window.OfficeDocxEngine.toCleanPlainText(msg.text);
-        await navigator.clipboard.writeText(clean);
-        showToast('Clean administrative text copied for e-Office / Word.');
-      };
+      if (msg.role === 'assistant') {
+        const copyBtn = document.createElement('button');
+        copyBtn.type = 'button';
+        copyBtn.className = 'btn btn-secondary btn-xs';
+        copyBtn.textContent = '📋 Copy Clean Text';
+        copyBtn.onclick = async () => {
+          const cleanForWord = window.OfficeDocxEngine.toCleanPlainText(cleanedText);
+          await navigator.clipboard.writeText(cleanForWord);
+          showToast('Clean official text copied to clipboard.');
+        };
 
-      const docxBtn = document.createElement('button');
-      docxBtn.className = 'btn btn-secondary btn-xs';
-      const matchedDocx = (msg.precedents || []).find(
-        (p) => p.sourceType === 'LOCAL_ARCHIVE' && p.ext === 'docx'
-      );
-      docxBtn.textContent = matchedDocx
-        ? '📘 Download .DOCX (Clone Precedent)'
-        : '📄 Download Official .DOCX';
-      docxBtn.onclick = () => handleExportDocx(msg.text, matchedDocx);
+        const docxBtn = document.createElement('button');
+        docxBtn.type = 'button';
+        docxBtn.className = 'btn btn-secondary btn-xs';
+        const matchedDocx = (msg.precedents || []).find(
+          (p) => p.sourceType === 'LOCAL_ARCHIVE' && p.ext === 'docx'
+        );
+        docxBtn.textContent = matchedDocx
+          ? '📘 Download .DOCX (Clone Precedent)'
+          : '📄 Download Official .DOCX';
+        docxBtn.onclick = () => handleExportDocx(cleanedText, matchedDocx);
 
-      const saveVaultBtn = document.createElement('button');
-      saveVaultBtn.className = 'btn btn-primary btn-xs';
-      saveVaultBtn.textContent = '⭐ Save as Finalized Reference';
-      saveVaultBtn.onclick = () => handleSaveAsFinalizedReference(msg.text, 'Assistant Draft');
+        actions.appendChild(copyBtn);
+        actions.appendChild(docxBtn);
+      }
 
-      actions.appendChild(copyBtn);
-      actions.appendChild(docxBtn);
-      actions.appendChild(saveVaultBtn);
-      bubble.appendChild(actions);
-    } else if (msg.role === 'user' && msg.text && msg.text.length > 40) {
-      const actions = document.createElement('div');
-      actions.className = 'msg-actions';
-      const saveUserVaultBtn = document.createElement('button');
-      saveUserVaultBtn.className = 'btn btn-ghost btn-xs';
-      saveUserVaultBtn.textContent = '⭐ Save Pasted Note to Finalized Vault';
-      saveUserVaultBtn.onclick = () => handleSaveAsFinalizedReference(msg.text, 'User Pasted Finalized Note');
-      actions.appendChild(saveUserVaultBtn);
+      const saveDraftBtn = document.createElement('button');
+      saveDraftBtn.type = 'button';
+      saveDraftBtn.className = 'btn btn-primary btn-xs';
+      saveDraftBtn.textContent = '⭐ Save as Finalized Draft';
+      saveDraftBtn.onclick = () => openQuickSaveModal(cleanedText);
+      actions.appendChild(saveDraftBtn);
+
       bubble.appendChild(actions);
     }
 
     row.appendChild(bubble);
     return row;
+  }
+
+  /**
+   * Opens the Quick-Label Save as Finalized Draft modal (0 API credits).
+   */
+  function openQuickSaveModal(rawDraftText) {
+    const clean = sanitizeOfficialDraftText(rawDraftText);
+    if (!clean || clean.length < 15) {
+      showToast('Paste or select a draft before saving to the Finalized Vault.', 'error');
+      return;
+    }
+
+    state.quickSaveDraftSourceText = clean;
+    $('quickSaveTitleInput').value = window.OfficeCidcoBrain.extractSuggestedTitle(clean);
+    $('quickSaveCategorySelect').value = detectDocumentCategory(clean);
+    $('quickSavePreviewText').textContent = clean.slice(0, 600) + (clean.length > 600 ? '...' : '');
+    $('quickSaveModal').classList.remove('hidden');
+    setTimeout(() => $('quickSaveTitleInput').focus(), 40);
   }
 
   async function handleExportDocx(draftedText, matchedDocxPrecedent) {
@@ -279,43 +406,15 @@
         showToast(`Cloned formatting from ${matchedDocxPrecedent.name}`);
       } else {
         blob = await window.OfficeDocxEngine.buildFallbackCidcoDocx(draftedText);
-        showToast('Generated official CIDCO .DOCX document.');
+        showToast('Generated official .DOCX document.');
       }
       const stamp = new Date().toISOString().slice(0, 10);
-      window.OfficeDocxEngine.triggerBlobDownload(blob, `CIDCO_MM_Commercial_${stamp}.docx`);
+      window.OfficeDocxEngine.triggerBlobDownload(blob, `Official_Draft_${stamp}.docx`);
     } catch (err) {
       showToast(`DOCX Export Error: ${err.message}`, 'error');
     }
   }
 
-  async function handleSaveAsFinalizedReference(content, sourceLabel) {
-    try {
-      const entry = await window.OfficeCidcoBrain.saveFinalizedReference({
-        content,
-        sourceFileName: sourceLabel
-      });
-      showToast(`Saved "${entry.title}" to Finalized Reference Vault.`);
-
-      // Trigger silent background rule extraction via gemini-3.5-flash-lite
-      const apiKey = window.OfficeCryptoVault.getApiKey();
-      if (apiKey) {
-        const learned = await window.OfficeCidcoBrain.extractAmendmentsSilently(
-          content,
-          apiKey,
-          entry.title
-        );
-        if (learned.length > 0) {
-          showToast(`Learned ${learned.length} new CIDCO rule(s) in background.`);
-        }
-      }
-    } catch (err) {
-      showToast(err.message, 'error');
-    }
-  }
-
-  /**
-   * Processes images/scans/PDFs/DOCX added via Ctrl+V paste, drag-drop, or file input
-   */
   async function ingestFiles(fileList) {
     for (const file of Array.from(fileList)) {
       const ext = file.name.split('.').pop().toLowerCase();
@@ -326,8 +425,7 @@
           name: file.name || `Noting_Scan_${Date.now()}.jpg`,
           mimeType: 'image/jpeg',
           base64: dataUrl.split(',')[1],
-          previewUrl: dataUrl,
-          extractedText: ''
+          previewUrl: dataUrl
         });
       } else if (ext === 'pdf' && typeof pdfjsLib !== 'undefined') {
         const buf = await file.arrayBuffer();
@@ -340,23 +438,28 @@
         await page.render({ canvasContext: canvas.getContext('2d'), viewport }).promise;
         const dataUrl = canvas.toDataURL('image/jpeg', 0.85);
 
-        const tc = await page.getTextContent();
-        const txt = tc.items.map((i) => i.str).join(' ').trim();
-
         state.pendingAttachments.push({
           name: file.name,
           mimeType: 'image/jpeg',
           base64: dataUrl.split(',')[1],
-          previewUrl: dataUrl,
-          extractedText: txt
+          previewUrl: dataUrl
         });
-      } else if (ext === 'docx') {
+      } else if (ext === 'docx' && typeof JSZip !== 'undefined') {
+        const zip = await JSZip.loadAsync(await file.arrayBuffer());
+        const docXml = zip.file('word/document.xml');
+        const txt = docXml
+          ? (await docXml.async('string'))
+              .replace(/<w:p[^>]*>/g, '\n')
+              .replace(/<[^>]+>/g, ' ')
+              .replace(/\s+/g, ' ')
+              .trim()
+          : '';
         state.pendingAttachments.push({
           name: file.name,
-          mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+          mimeType: 'text/plain',
           base64: null,
           previewUrl: null,
-          extractedText: `[Attached DOCX File: ${file.name}]`
+          extractedText: txt.slice(0, 8000)
         });
       }
     }
@@ -411,11 +514,40 @@
       const lbl = document.createElement('span');
       lbl.textContent = att.name;
       const rm = document.createElement('button');
+      rm.type = 'button';
       rm.className = 'attach-remove';
       rm.textContent = '✕';
       rm.onclick = () => {
         state.pendingAttachments.splice(idx, 1);
         renderAttachmentPreviewBar();
+      };
+      chip.appendChild(lbl);
+      chip.appendChild(rm);
+      bar.appendChild(chip);
+    });
+  }
+
+  function renderPinnedArchiveBar() {
+    const bar = $('pinnedArchiveBar');
+    bar.innerHTML = '';
+    if (state.pinnedArchiveFiles.length === 0) {
+      bar.classList.add('hidden');
+      return;
+    }
+
+    bar.classList.remove('hidden');
+    state.pinnedArchiveFiles.forEach((item, idx) => {
+      const chip = document.createElement('div');
+      chip.className = 'attach-chip';
+      const lbl = document.createElement('span');
+      lbl.textContent = `📌 Pinned Archive: ${item.name}`;
+      const rm = document.createElement('button');
+      rm.type = 'button';
+      rm.className = 'attach-remove';
+      rm.textContent = '✕';
+      rm.onclick = () => {
+        state.pinnedArchiveFiles.splice(idx, 1);
+        renderPinnedArchiveBar();
       };
       chip.appendChild(lbl);
       chip.appendChild(rm);
@@ -433,18 +565,31 @@
     const inputEl = $('promptInput');
     const rawPrompt = inputEl.value.trim();
     const attachments = [...state.pendingAttachments];
+    const pinnedPaths = state.pinnedArchiveFiles.map((f) => f.path);
 
-    if (!rawPrompt && attachments.length === 0) return;
+    if (!rawPrompt && attachments.length === 0 && pinnedPaths.length === 0) return;
 
     const effectivePrompt =
       rawPrompt ||
-      'Examine this attached CIDCO noting/correspondence image (English/Marathi/Hindi), extract the File Number, Subject, Reference, C/ and N/ page references, and last officer remarks, and draft the exact next chronological noting or correspondence.';
+      'Examine the attached document/image, extract exact File Number, Subject, Reference, page notations, and last remarks, and draft the exact next chronological official note or letter.';
 
-    const session = getActiveSession();
-    if (session.messages.length === 0) {
-      session.title = effectivePrompt.slice(0, 44) + (effectivePrompt.length > 44 ? '...' : '');
-      renderSidebarHistory();
+    let session = getActiveSession();
+    if (!session) {
+      session = await createNewTab(false);
     }
+
+    // Auto-detect category and automatically switch the workspace into that sorted tab category
+    const detectedCat = detectDocumentCategory(effectivePrompt);
+    session.category = detectedCat;
+    if (session.messages.length === 0) {
+      session.title = effectivePrompt.slice(0, 42) + (effectivePrompt.length > 42 ? '...' : '');
+    }
+    setCategoryFilter(detectedCat);
+
+    const attachedDocxText = attachments
+      .filter((a) => a.extractedText)
+      .map((a) => `\n[Attached File: ${a.name}]\n${a.extractedText}`)
+      .join('\n');
 
     const userMsg = {
       role: 'user',
@@ -462,24 +607,16 @@
     inputEl.style.height = 'auto';
     state.pendingAttachments = [];
     renderAttachmentPreviewBar();
+    renderWorkspaceTabsAndSidebar();
     renderMessages();
 
-    // Check if user explicitly said "for future reference" -> auto-save to Finalized Vault
-    const isSaveReferenceIntent = /\b(for future reference|save as finalized|save to vault)\b/i.test(
-      effectivePrompt
-    );
-    if (isSaveReferenceIntent && effectivePrompt.length > 60) {
-      handleSaveAsFinalizedReference(effectivePrompt, 'Chat Finalized Reference');
-    }
-
-    // Show typing indicator
     state.isGenerating = true;
     $('sendBtn').disabled = true;
+
     const container = $('messagesContainer');
     const typingRow = document.createElement('div');
     typingRow.className = 'msg-row assistant';
-    typingRow.id = 'typingIndicatorRow';
-    typingRow.innerHTML = `<div class="msg-bubble"><span class="typing-dots">Retrieving CIDCO precedents &amp; enforcing 12-point QC</span></div>`;
+    typingRow.innerHTML = `<div class="msg-bubble"><span class="typing-dots">Checking encrypted vault &amp; matching precedents</span></div>`;
     container.appendChild(typingRow);
     container.scrollTop = container.scrollHeight;
 
@@ -487,39 +624,50 @@
       const apiKey = window.OfficeCryptoVault.getApiKey();
       const model = $('modelSelect').value;
 
-      // 1. Retrieve Top 7 Precedents (Finalized Vault + Local Archive)
-      const candidates = window.OfficeRagEngine.retrieveCandidates(
-        effectivePrompt,
-        window.OfficeCidcoBrain.finalizedReferences,
-        7
-      );
-
-      // 2. Tier 3 On-Demand Vision: Render scanned PDFs/images among top candidates
-      const visionAttachments = [];
-      for (const cand of candidates.slice(0, 3)) {
-        if (cand.needsVision) {
-          const rendered = await window.OfficeRagEngine.renderCandidateToVisionImages(cand, 2);
-          visionAttachments.push(...rendered);
+      // If an image was pasted with a short prompt and archive is connected, extract plot/file IDs
+      let retrievalQuery = effectivePrompt;
+      const firstImage = attachments.find((a) => a.base64);
+      if (firstImage && effectivePrompt.length < 140 && window.OfficeRagEngine.catalogMap.size > 0) {
+        const extractedIds = await window.OfficeRagEngine.extractIdentifiersFromImage(
+          apiKey,
+          firstImage
+        );
+        if (extractedIds) {
+          retrievalQuery = `${effectivePrompt} ${extractedIds}`;
         }
       }
 
-      // 3. Apply Local PII Masking Shield if enabled
-      const { maskedText, tokenMap } = window.OfficeCryptoVault.maskText(effectivePrompt);
+      const candidates = window.OfficeRagEngine.retrieveCandidates(
+        retrievalQuery,
+        window.OfficeCidcoBrain.finalizedReferences,
+        pinnedPaths
+      );
 
-      // 4. Generate Draft via Gemini REST API
-      const rawDraft = await window.OfficeRagEngine.generateCidcoDraft({
+      const combinedPrompt = attachedDocxText
+        ? `${effectivePrompt}\n${attachedDocxText}`
+        : effectivePrompt;
+
+      const { maskedText, tokenMap } = window.OfficeCryptoVault.maskText(combinedPrompt);
+
+      const rawDraft = await window.OfficeRagEngine.generateDraft({
         apiKey,
         model,
         systemInstruction: window.OfficeCidcoBrain.buildSystemPrompt(),
         conversationHistory: session.messages.slice(0, -1),
         userPrompt: maskedText,
         userImages: attachments.filter((a) => a.base64),
-        retrievedCandidates: candidates,
-        visionAttachments
+        retrievedCandidates: candidates
       });
 
-      // 5. Unmask PII locally
-      const finalDraft = window.OfficeCryptoVault.unmaskText(rawDraft, tokenMap);
+      const unmaskedDraft = window.OfficeCryptoVault.unmaskText(rawDraft, tokenMap);
+      const finalDraft = sanitizeOfficialDraftText(unmaskedDraft);
+
+      // Update tab category from generated draft if clearer
+      const refinedCat = detectDocumentCategory(finalDraft);
+      if (refinedCat !== 'Office Notings' && session.category === 'Office Notings') {
+        session.category = refinedCat;
+        setCategoryFilter(refinedCat);
+      }
 
       typingRow.remove();
 
@@ -531,22 +679,9 @@
         timestamp: new Date().toISOString()
       });
 
-      saveSessions();
+      await window.OfficeCryptoVault.persistVaultData();
+      renderWorkspaceTabsAndSidebar();
       renderMessages();
-
-      // If user corrected a previous assistant draft in chat, extract rule silently
-      if (
-        session.messages.length >= 3 &&
-        /\b(instead|always use|do not use|correct|change to|replace with|should be)\b/i.test(
-          effectivePrompt
-        )
-      ) {
-        window.OfficeCidcoBrain.extractAmendmentsSilently(
-          `User Correction Instruction: ${effectivePrompt}`,
-          apiKey,
-          'Draft Correction'
-        );
-      }
     } catch (err) {
       typingRow.remove();
       session.messages.push({
@@ -555,7 +690,7 @@
         model: $('modelSelect').value,
         timestamp: new Date().toISOString()
       });
-      saveSessions();
+      await window.OfficeCryptoVault.persistVaultData();
       renderMessages();
     } finally {
       state.isGenerating = false;
@@ -563,47 +698,56 @@
     }
   }
 
-  /* ==================== PIN LOCK & MODALS ==================== */
-
   function openPinModal() {
+    document.body.classList.add('vault-locked');
     const hasVault = window.OfficeCryptoVault.hasExistingVault();
     $('pinModalTitle').textContent = hasVault
       ? 'Unlock OfficeVault AI'
-      : 'Initialize Master Session PIN';
+      : 'Create Master Session PIN';
     $('pinModalSubtitle').textContent = hasVault
-      ? 'Enter your 4–6 digit Session PIN to decrypt your local API key.'
-      : 'Create a 4–6 digit PIN to encrypt your Gemini API key locally with Web Crypto AES-GCM.';
+      ? 'Enter your 4–6 digit PIN to decrypt your local vault.'
+      : 'Set a 4–6 digit PIN to encrypt your API key, drafts, and rules with AES-256-GCM.';
     $('pinSetupFields').classList.toggle('hidden', hasVault);
-    $('pinSubmitBtn').textContent = hasVault ? 'Unlock Vault' : 'Create Vault & Unlock';
+    $('pinSubmitBtn').textContent = hasVault ? 'Unlock Encrypted Vault' : 'Create & Unlock Vault';
     $('pinInput').value = '';
     $('pinConfirmInput').value = '';
     $('pinError').classList.add('hidden');
+
+    const lockSecs = window.OfficeCryptoVault.getLockoutRemainingSeconds();
+    const lockBanner = $('pinLockoutTimer');
+    if (lockSecs > 0) {
+      lockBanner.textContent = `Vault temporarily locked due to failed attempts. Try again in ${lockSecs}s.`;
+      lockBanner.classList.remove('hidden');
+    } else {
+      lockBanner.classList.add('hidden');
+    }
+
     $('pinModal').classList.remove('hidden');
-    setTimeout(() => $('pinInput').focus(), 50);
+    setTimeout(() => $('pinInput').focus(), 40);
   }
 
   function renderVaultInspector() {
     const refs = window.OfficeCidcoBrain.finalizedReferences;
-    const amds = window.OfficeCidcoBrain.learnedAmendments;
+    const rules = window.OfficeCidcoBrain.customRules;
 
     $('tabFinalizedCount').textContent = refs.length;
-    $('tabAmendmentsCount').textContent = amds.length;
-    $('rulebookPreview').textContent = window.OfficeCidcoBrain.getRulebookText();
+    $('tabRulesCount').textContent = rules.length;
+    $('formatGuidePreview').textContent = window.OfficeCidcoBrain.getRulebookText();
 
     const finList = $('finalizedList');
     finList.innerHTML = refs.length
       ? ''
-      : '<p class="muted-text">No finalized references saved yet. Click "⭐ Save as Finalized Reference" on any draft or say "for future reference" in chat.</p>';
+      : '<p class="muted-text">No finalized drafts saved yet. Click "⭐ Save as Finalized Draft" in chat to store approved templates with 0 API credits.</p>';
 
     for (const r of refs) {
       const card = document.createElement('div');
       card.className = 'vault-item-card';
       card.innerHTML = `
         <div class="vault-item-head">
-          <span class="vault-item-title">⭐ ${r.title} <small class="muted-text">(${r.category} • ${r.language})</small></span>
-          <button type="button" class="btn btn-danger-soft btn-xs" data-del-ref="${r.id}">Delete</button>
+          <span class="vault-item-title">⭐ ${escapeHtml(r.title)} <small class="muted-text">(${escapeHtml(r.category)} • ${escapeHtml(r.language)})</small></span>
+          <button type="button" class="btn btn-danger-soft btn-xs" data-del-ref="${escapeHtml(r.id)}">Delete</button>
         </div>
-        <div class="vault-item-body">${r.content.slice(0, 450)}${r.content.length > 450 ? '...' : ''}</div>
+        <div class="vault-item-body">${escapeHtml(r.content.slice(0, 420))}${r.content.length > 420 ? '...' : ''}</div>
       `;
       card.querySelector('[data-del-ref]').onclick = async () => {
         await window.OfficeCidcoBrain.deleteFinalizedReference(r.id);
@@ -612,47 +756,89 @@
       finList.appendChild(card);
     }
 
-    const amdList = $('amendmentsList');
-    amdList.innerHTML = amds.length
+    const rulesList = $('customRulesList');
+    rulesList.innerHTML = rules.length
       ? ''
-      : '<p class="muted-text">No dynamic rules learned yet. They are extracted automatically when you save finalized notes or correct drafts.</p>';
+      : '<p class="muted-text">No custom rules or circulars added yet. Add your internal circulars, BR numbers, or designation instructions here—stored 100% locally in encrypted form.</p>';
 
-    for (const a of amds) {
+    for (const rule of rules) {
       const card = document.createElement('div');
       card.className = 'vault-item-card';
       card.innerHTML = `
         <div class="vault-item-head">
-          <span class="vault-item-title">[${a.ruleType}]</span>
-          <button type="button" class="btn btn-danger-soft btn-xs" data-del-amd="${a.id}">Remove</button>
+          <span class="vault-item-title">[${escapeHtml(rule.ruleType)}]</span>
+          <button type="button" class="btn btn-danger-soft btn-xs" data-del-rule="${escapeHtml(rule.id)}">Remove</button>
         </div>
-        <div class="vault-item-body">${a.ruleText}</div>
+        <div class="vault-item-body">${escapeHtml(rule.ruleText)}</div>
       `;
-      card.querySelector('[data-del-amd]').onclick = async () => {
-        await window.OfficeCidcoBrain.deleteLearnedAmendment(a.id);
+      card.querySelector('[data-del-rule]').onclick = async () => {
+        await window.OfficeCidcoBrain.deleteCustomRule(rule.id);
         renderVaultInspector();
       };
-      amdList.appendChild(card);
+      rulesList.appendChild(card);
     }
   }
 
-  /* ==================== WORKER & ARCHIVE UI UPDATES ==================== */
+  function renderArchivePickerList(query = '') {
+    const list = $('archivePickerList');
+    const stats = $('archivePickerStats');
+    const total = window.OfficeRagEngine.catalogMap.size;
+
+    if (total === 0) {
+      stats.textContent = 'No local folder files indexed yet. Connect your local folder from the left sidebar.';
+      list.innerHTML = '';
+      return;
+    }
+
+    const matches = window.OfficeRagEngine.searchCatalogByFilename(query, 35);
+    stats.textContent = `Showing ${matches.length} matching file(s) out of ${total.toLocaleString()} indexed files (max 3 can be pinned).`;
+    list.innerHTML = '';
+
+    for (const item of matches) {
+      const row = document.createElement('div');
+      row.className = 'picker-item';
+      row.innerHTML = `
+        <div style="min-width:0;">
+          <div style="font-weight:600; font-size:13px; overflow:hidden; text-overflow:ellipsis;">${escapeHtml(item.name)}</div>
+          <div class="muted-text" style="font-size:11px; overflow:hidden; text-overflow:ellipsis;">${escapeHtml(item.folder || 'Root')} • ${escapeHtml(item.category)}</div>
+        </div>
+        <button type="button" class="btn btn-primary btn-xs">Pin File</button>
+      `;
+      row.onclick = () => {
+        if (state.pinnedArchiveFiles.some((p) => p.path === item.path)) {
+          showToast('File already pinned.');
+          return;
+        }
+        if (state.pinnedArchiveFiles.length >= 3) {
+          showToast('Maximum 3 archive files can be pinned at once.', 'error');
+          return;
+        }
+        state.pinnedArchiveFiles.push(item);
+        renderPinnedArchiveBar();
+        $('archivePickerModal').classList.add('hidden');
+        showToast(`Pinned "${item.name}" to your prompt.`);
+      };
+      list.appendChild(row);
+    }
+  }
 
   function handleWorkerMessage(msg) {
     if (msg.type === 'TIER1_PROGRESS') {
-      $('indexProgressLabel').textContent = `Tier 1 Scan: ${msg.totalDiscovered.toLocaleString()} files found...`;
+      $('indexProgressLabel').textContent = `Scanning folder: ${msg.totalDiscovered.toLocaleString()} files...`;
       renderCategoryChips(msg.categoryCounts);
     } else if (msg.type === 'TIER1_COMPLETE') {
-      $('indexProgressLabel').textContent = `Tier 1 Done (${msg.totalDiscovered.toLocaleString()} files) • Indexing text...`;
+      $('indexProgressLabel').textContent = `Found ${msg.totalDiscovered.toLocaleString()} files • Syncing metadata...`;
       renderCategoryChips(msg.categoryCounts);
     } else if (msg.type === 'TIER2_BATCH') {
       const pct = msg.totalFiles > 0 ? Math.round((msg.processedCount / msg.totalFiles) * 100) : 100;
-      $('indexProgressLabel').textContent = `Indexed ${msg.processedCount.toLocaleString()} / ${msg.totalFiles.toLocaleString()} files`;
+      $('indexProgressLabel').textContent = `Synced ${msg.processedCount.toLocaleString()} / ${msg.totalFiles.toLocaleString()}`;
       $('indexPercentLabel').textContent = `${pct}%`;
       $('indexProgressBar').style.width = `${pct}%`;
     } else if (msg.type === 'TIER2_COMPLETE') {
-      $('indexProgressLabel').textContent = `Indexed ${msg.processedCount.toLocaleString()} / ${msg.totalFiles.toLocaleString()} files (Ready)`;
+      $('indexProgressLabel').textContent = `Ready (${msg.totalFiles.toLocaleString()} files indexed)`;
       $('indexPercentLabel').textContent = '100%';
       $('indexProgressBar').style.width = '100%';
+      showToast(`Metadata sync complete (${msg.totalFiles.toLocaleString()} files ready).`);
     }
   }
 
@@ -676,49 +862,41 @@
     $('connectedFolderName').title = folderName;
   }
 
-  /* ==================== EVENT BINDINGS & INIT ==================== */
-
   async function initApp() {
-    await window.OfficeCidcoBrain.init();
-    window.OfficeCidcoBrain.setOnChangeCallback(({ finalizedCount, amendmentsCount }) => {
+    if (typeof pdfjsLib !== 'undefined') {
+      pdfjsLib.GlobalWorkerOptions.workerSrc =
+        'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
+    }
+
+    await window.OfficeCryptoVault.init();
+    await window.OfficeRagEngine.init();
+
+    window.OfficeCidcoBrain.setOnChangeCallback(({ finalizedCount, rulesCount }) => {
       $('vaultCountBadge').textContent = finalizedCount;
-      $('amendmentCountBadge').textContent = amendmentsCount;
+      $('ruleCountBadge').textContent = rulesCount;
     });
-    $('vaultCountBadge').textContent = window.OfficeCidcoBrain.finalizedReferences.length;
-    $('amendmentCountBadge').textContent = window.OfficeCidcoBrain.learnedAmendments.length;
 
     window.OfficeCryptoVault.setOnLockCallback(() => {
       $('settingsApiKey').value = '';
       openPinModal();
-      showToast('Session Vault Locked.', 'error');
     });
 
     window.OfficeRagEngine.setWorkerEventHandler(handleWorkerMessage);
 
-    // Check if a previously connected FileSystemDirectoryHandle exists in IndexedDB
     const savedHandle = await window.OfficeRagEngine.loadSavedDirectoryHandle();
     if (savedHandle) {
       $('reconnectFolderBtn').classList.remove('hidden');
       $('reconnectFolderBtn').textContent = `↻ Reconnect "${savedHandle.name}"`;
     }
 
-    // Hydrate any previously indexed local records
     const cachedCount = await window.OfficeRagEngine.hydrateSearchIndexFromIndexedDb();
     if (cachedCount > 0) {
       $('indexProgressLabel').textContent = `${cachedCount.toLocaleString()} cached files ready`;
     }
 
-    // Sync PII Toggle UI
-    const piiOn = window.OfficeCryptoVault.isPiiShieldEnabled();
-    $('piiToggleBtn').classList.toggle('active', piiOn);
-    $('piiStatusText').textContent = piiOn ? 'ON' : 'OFF';
-
-    loadSessions();
-    renderSidebarHistory();
-    renderMessages();
     openPinModal();
 
-    // PIN Form Submit
+    // PIN Unlock / Setup Handler
     $('pinForm').onsubmit = async (e) => {
       e.preventDefault();
       const pin = $('pinInput').value.trim();
@@ -736,16 +914,31 @@
           const initialKey = $('initialApiKeyInput').value.trim();
           await window.OfficeCryptoVault.setupNewVault(pin, initialKey);
         }
+
+        document.body.classList.remove('vault-locked');
         $('pinModal').classList.add('hidden');
-        showToast('Vault unlocked.');
+
+        $('vaultCountBadge').textContent = window.OfficeCidcoBrain.finalizedReferences.length;
+        $('ruleCountBadge').textContent = window.OfficeCidcoBrain.customRules.length;
+
+        if (getSessions().length === 0) {
+          await createNewTab(false);
+        } else {
+          state.activeSessionId = getSessions()[0].id;
+        }
+
+        renderWorkspaceTabsAndSidebar();
+        renderMessages();
+        showToast('Encrypted vault unlocked.');
       } catch (err) {
         errBox.textContent = err.message;
         errBox.classList.remove('hidden');
       }
     };
 
-    // Global Ctrl+V Clipboard Image Paste Handler (WhatsApp Web / Snipping Tool)
+    // Clipboard Image Paste (Ctrl+V)
     window.addEventListener('paste', async (e) => {
+      if (!window.OfficeCryptoVault.isUnlocked) return;
       const items = e.clipboardData?.items;
       if (!items) return;
       const imageFiles = [];
@@ -758,13 +951,14 @@
       if (imageFiles.length > 0) {
         e.preventDefault();
         await ingestFiles(imageFiles);
-        showToast(`Pasted ${imageFiles.length} noting image(s) from clipboard.`);
+        showToast(`Pasted ${imageFiles.length} scan image(s) from clipboard.`);
       }
     });
 
-    // Global Drag & Drop Support
+    // Drag & Drop File Upload
     let dragCounter = 0;
     window.addEventListener('dragenter', (e) => {
+      if (!window.OfficeCryptoVault.isUnlocked) return;
       e.preventDefault();
       dragCounter++;
       $('dropOverlay').classList.remove('hidden');
@@ -782,12 +976,11 @@
       e.preventDefault();
       dragCounter = 0;
       $('dropOverlay').classList.add('hidden');
-      if (e.dataTransfer?.files?.length) {
+      if (window.OfficeCryptoVault.isUnlocked && e.dataTransfer?.files?.length) {
         await ingestFiles(e.dataTransfer.files);
       }
     });
 
-    // File Input Button
     $('fileInput').onchange = async (e) => {
       if (e.target.files?.length) {
         await ingestFiles(e.target.files);
@@ -795,7 +988,7 @@
       }
     };
 
-    // Send & Enter Key
+    // Composer Buttons
     $('sendBtn').onclick = handleSendPrompt;
     $('promptInput').onkeydown = (e) => {
       if (e.key === 'Enter' && !e.shiftKey) {
@@ -808,7 +1001,71 @@
       this.style.height = Math.min(this.scrollHeight, 180) + 'px';
     };
 
-    // Starter Prompt Cards
+    // Quick-Label Save as Finalized Draft (0 API Credits)
+    $('quickSaveDraftBtn').onclick = () => {
+      const draftText = $('promptInput').value.trim();
+      if (!draftText) {
+        showToast('Paste your approved note/letter in the box first, then click Save as Finalized Draft.', 'error');
+        return;
+      }
+      openQuickSaveModal(draftText);
+    };
+
+    $('confirmQuickSaveBtn').onclick = async () => {
+      try {
+        const entry = await window.OfficeCidcoBrain.saveFinalizedReference({
+          title: $('quickSaveTitleInput').value,
+          category: $('quickSaveCategorySelect').value,
+          content: state.quickSaveDraftSourceText,
+          sourceFileName: 'Quick-Saved Finalized Draft'
+        });
+        $('quickSaveModal').classList.add('hidden');
+        if ($('promptInput').value.trim() === state.quickSaveDraftSourceText) {
+          $('promptInput').value = '';
+          $('promptInput').style.height = 'auto';
+        }
+        showToast(`Saved "${entry.title}" to Encrypted Vault (0 API credits used).`);
+      } catch (err) {
+        showToast(err.message, 'error');
+      }
+    };
+
+    // Manual Archive File Picker
+    $('pickArchiveFileBtn').onclick = () => {
+      $('archiveSearchInput').value = '';
+      renderArchivePickerList('');
+      $('archivePickerModal').classList.remove('hidden');
+      setTimeout(() => $('archiveSearchInput').focus(), 40);
+    };
+    $('archiveSearchInput').oninput = (e) => renderArchivePickerList(e.target.value);
+
+    // Multi-Tab & Category Controls
+    $('newChatBtn').onclick = () => createNewTab(true);
+    $('inlineNewTabBtn').onclick = () => createNewTab(true);
+    $('toggleSidebarBtn').onclick = () => $('sidebar').classList.toggle('collapsed');
+    $('lockVaultBtn').onclick = () => window.OfficeCryptoVault.lockVault();
+
+    document.querySelectorAll('.cat-tab').forEach((btn) => {
+      btn.onclick = () => setCategoryFilter(btn.getAttribute('data-category'));
+    });
+
+    $('workspaceSearchToggleBtn').onclick = () => {
+      $('workspaceSearchBar').classList.toggle('hidden');
+      if (!$('workspaceSearchBar').classList.contains('hidden')) {
+        $('workspaceSearchInput').focus();
+      }
+    };
+    $('workspaceSearchInput').oninput = (e) => {
+      state.searchQuery = e.target.value;
+      renderWorkspaceTabsAndSidebar();
+    };
+    $('clearWorkspaceSearchBtn').onclick = () => {
+      state.searchQuery = '';
+      $('workspaceSearchInput').value = '';
+      $('workspaceSearchBar').classList.add('hidden');
+      renderWorkspaceTabsAndSidebar();
+    };
+
     document.querySelectorAll('.starter-card').forEach((btn) => {
       btn.onclick = () => {
         $('promptInput').value = btn.getAttribute('data-prompt') || '';
@@ -816,25 +1073,12 @@
       };
     });
 
-    // Sidebar & Topbar Controls
-    $('toggleSidebarBtn').onclick = () => $('sidebar').classList.toggle('collapsed');
-    $('newChatBtn').onclick = () => createNewSession(true);
-    $('lockVaultBtn').onclick = () => window.OfficeCryptoVault.lockVault();
-
-    $('piiToggleBtn').onclick = () => {
-      const next = !window.OfficeCryptoVault.isPiiShieldEnabled();
-      window.OfficeCryptoVault.setPiiShieldEnabled(next);
-      $('piiToggleBtn').classList.toggle('active', next);
-      $('piiStatusText').textContent = next ? 'ON' : 'OFF';
-      showToast(`Local PII Masking Shield turned ${next ? 'ON' : 'OFF'}.`);
-    };
-
-    // Connect / Reconnect Local Folder
+    // Local Archive Controls (Non-Destructive)
     const handleConnectFolder = async () => {
       try {
         const handle = await window.OfficeRagEngine.connectNewFolder();
         setArchiveConnectedUI(handle.name);
-        showToast(`Connected to "${handle.name}". Tier 1 scan started.`);
+        showToast(`Connected "${handle.name}". Fast metadata sync started.`);
       } catch (err) {
         showToast(err.message, 'error');
       }
@@ -846,13 +1090,22 @@
       try {
         const handle = await window.OfficeRagEngine.reconnectSavedFolder();
         setArchiveConnectedUI(handle.name);
-        showToast(`Reconnected "${handle.name}" in 1 click.`);
+        showToast(`Reconnected "${handle.name}" (preserved cached index).`);
       } catch (err) {
         showToast(err.message, 'error');
       }
     };
 
-    // Indexer Pause / Resume & Priority Folder
+    $('deleteFolderCacheBtn').onclick = async () => {
+      if (!confirm('Delete the stored local folder catalog cache from this browser?')) return;
+      await window.OfficeRagEngine.clearStoredFolderData();
+      $('reconnectFolderBtn').classList.add('hidden');
+      $('indexProgressLabel').textContent = '0 cached files';
+      $('indexPercentLabel').textContent = '0%';
+      $('indexProgressBar').style.width = '0%';
+      showToast('Stored folder catalog cleared.');
+    };
+
     $('pauseResumeIndexBtn').onclick = () => {
       state.isIndexPaused = !state.isIndexPaused;
       if (state.isIndexPaused) {
@@ -867,70 +1120,17 @@
     $('pickPrioritySubfolderBtn').onclick = () => {
       const current = $('settingsPriorityFolder').value;
       const chosen = prompt(
-        'Enter subfolder path/keyword to prioritize during background indexing (e.g., Commercial/2025 or Board Notes):',
+        'Enter subfolder keyword to prioritize during scan (e.g., Commercial/2026):',
         current
       );
       if (chosen !== null) {
         $('settingsPriorityFolder').value = chosen;
         window.OfficeRagEngine.setPriorityFolder(chosen);
-        showToast(chosen ? `Prioritizing subfolder: ${chosen}` : 'Priority filter cleared.');
+        showToast(chosen ? `Priority folder set: ${chosen}` : 'Priority filter cleared.');
       }
     };
 
-    // Settings Modal
-    $('openSettingsBtn').onclick = () => {
-      $('settingsApiKey').value = window.OfficeCryptoVault.getApiKey();
-      $('settingsAutoLock').value = String(window.OfficeCryptoVault.prefs.autoLockMinutes || 15);
-      $('settingsCustomPii').value = window.OfficeCryptoVault.getCustomPiiTerms().join(', ');
-      $('settingsModal').classList.remove('hidden');
-    };
-
-    $('saveSettingsBtn').onclick = async () => {
-      try {
-        await window.OfficeCryptoVault.setApiKey($('settingsApiKey').value);
-        window.OfficeCryptoVault.setAutoLockMinutes($('settingsAutoLock').value);
-        const terms = $('settingsCustomPii')
-          .value.split(',')
-          .map((s) => s.trim())
-          .filter(Boolean);
-        window.OfficeCryptoVault.setCustomPiiTerms(terms);
-        window.OfficeRagEngine.setPriorityFolder($('settingsPriorityFolder').value);
-        $('settingsModal').classList.add('hidden');
-        showToast('Encrypted settings saved.');
-      } catch (err) {
-        showToast(err.message, 'error');
-      }
-    };
-
-    $('applyPriorityFolderBtn').onclick = () => {
-      const val = $('settingsPriorityFolder').value;
-      window.OfficeRagEngine.setPriorityFolder(val);
-      showToast('Priority folder updated.');
-    };
-
-    // Export / Import Brain JSON
-    $('exportBrainBtn').onclick = () => {
-      const jsonStr = window.OfficeCidcoBrain.exportBrainToJson();
-      const blob = new Blob([jsonStr], { type: 'application/json' });
-      const dateStr = new Date().toISOString().slice(0, 10);
-      window.OfficeDocxEngine.triggerBlobDownload(blob, `CIDCO_OfficeVault_Brain_${dateStr}.json`);
-      showToast('Brain JSON exported for Multi-PC sync.');
-    };
-
-    $('importBrainInput').onchange = async (e) => {
-      const file = e.target.files?.[0];
-      if (!file) return;
-      try {
-        const text = await file.text();
-        const res = await window.OfficeCidcoBrain.importBrainFromJson(text);
-        showToast(`Imported ${res.importedRefs} reference(s) & ${res.importedRules} rule(s).`);
-      } catch (err) {
-        showToast(`Import Failed: ${err.message}`, 'error');
-      }
-      e.target.value = '';
-    };
-
-    // Vault & Rulebook Inspector Modal
+    // Encrypted Vault Modal Controls
     $('openVaultBtn').onclick = () => {
       renderVaultInspector();
       $('vaultModal').classList.remove('hidden');
@@ -953,19 +1153,84 @@
           title: $('manualRefTitle').value,
           category: $('manualRefCategory').value,
           content: $('manualRefContent').value,
-          sourceFileName: 'Manual Entry'
+          sourceFileName: 'Manual Vault Entry'
         });
         $('manualRefTitle').value = '';
         $('manualRefContent').value = '';
         $('manualRefForm').classList.add('hidden');
         renderVaultInspector();
-        showToast('Saved finalized CIDCO template to Vault.');
+        showToast('Saved finalized draft to encrypted vault (0 API credits).');
       } catch (err) {
         showToast(err.message, 'error');
       }
     };
 
-    // Close Modal Buttons
+    $('addCustomRuleBtn').onclick = () => $('customRuleForm').classList.remove('hidden');
+    $('cancelCustomRuleBtn').onclick = () => $('customRuleForm').classList.add('hidden');
+    $('saveCustomRuleBtn').onclick = async () => {
+      try {
+        await window.OfficeCidcoBrain.addCustomRule({
+          ruleType: $('customRuleType').value,
+          ruleText: $('customRuleText').value
+        });
+        $('customRuleText').value = '';
+        $('customRuleForm').classList.add('hidden');
+        renderVaultInspector();
+        showToast('Saved custom rule to encrypted vault.');
+      } catch (err) {
+        showToast(err.message, 'error');
+      }
+    };
+
+    // Settings & Backup Modal Controls
+    $('openSettingsBtn').onclick = () => {
+      $('settingsApiKey').value = window.OfficeCryptoVault.getApiKey();
+      $('settingsCustomPii').value = window.OfficeCryptoVault.getCustomPiiTerms().join(', ');
+      $('settingsModal').classList.remove('hidden');
+    };
+
+    $('saveSettingsBtn').onclick = async () => {
+      try {
+        await window.OfficeCryptoVault.setApiKey($('settingsApiKey').value);
+        const terms = $('settingsCustomPii')
+          .value.split(',')
+          .map((s) => s.trim())
+          .filter(Boolean);
+        await window.OfficeCryptoVault.setCustomPiiTerms(terms);
+        window.OfficeRagEngine.setPriorityFolder($('settingsPriorityFolder').value);
+        $('settingsModal').classList.add('hidden');
+        showToast('Encrypted settings saved.');
+      } catch (err) {
+        showToast(err.message, 'error');
+      }
+    };
+
+    $('applyPriorityFolderBtn').onclick = () => {
+      window.OfficeRagEngine.setPriorityFolder($('settingsPriorityFolder').value);
+      showToast('Priority folder updated.');
+    };
+
+    $('exportBrainBtn').onclick = () => {
+      const jsonStr = window.OfficeCidcoBrain.exportBrainToJson();
+      const blob = new Blob([jsonStr], { type: 'application/json' });
+      const dateStr = new Date().toISOString().slice(0, 10);
+      window.OfficeDocxEngine.triggerBlobDownload(blob, `OfficeVault_Brain_${dateStr}.json`);
+      showToast('Brain backup exported.');
+    };
+
+    $('importBrainInput').onchange = async (e) => {
+      const file = e.target.files?.[0];
+      if (!file) return;
+      try {
+        const text = await file.text();
+        const res = await window.OfficeCidcoBrain.importBrainFromJson(text);
+        showToast(`Imported ${res.importedRefs} draft(s) and ${res.importedRules} rule(s).`);
+      } catch (err) {
+        showToast(`Import Error: ${err.message}`, 'error');
+      }
+      e.target.value = '';
+    };
+
     document.querySelectorAll('[data-close-modal]').forEach((btn) => {
       btn.onclick = () => {
         const targetId = btn.getAttribute('data-close-modal');
