@@ -1,69 +1,114 @@
 /**
  * crypto-vault.js
- * Web Crypto API (PBKDF2 + AES-GCM) Master Session PIN Lock, Auto-Lock Timer,
- * and Reversible Local PII Masking Shield for CIDCO OfficeVault AI.
+ * Hardened Zero-Backend Cryptographic Vault:
+ * - AES-256-GCM encryption for API key, open chat tabs, Finalized Drafts, and Custom Rules
+ * - PBKDF2-HMAC-SHA256 with 600,000 iterations
+ * - 30-second mouse/keyboard/scroll inactivity full-blur lock (free tab switching & clipboard)
+ * - Exponential PIN brute-force lockout
+ * - Always-on local PII masking shield
  */
 
 (function (global) {
   'use strict';
 
-  const STORAGE_KEY_VAULT = 'officevault_encrypted_vault_v1';
-  const STORAGE_KEY_PREFS = 'officevault_public_prefs_v1';
-  const MAGIC_HEADER = 'OFFICEVAULT_CIDCO_OK_V1';
+  const META_STORAGE_KEY = 'officevault_crypto_meta_v2';
+  const LOCKOUT_STORAGE_KEY = 'officevault_pin_lockout_v2';
+  const ENCRYPTED_DB_NAME = 'OfficeVaultEncryptedVaultDB';
+  const ENCRYPTED_STORE = 'encrypted_payloads';
+  const PBKDF2_ITERATIONS = 600000;
+  const INACTIVITY_TIMEOUT_MS = 30000; // 30 seconds strict desk privacy lock
+
+  function bufToBase64(buf) {
+    const bytes = new Uint8Array(buf);
+    let bin = '';
+    for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+    return btoa(bin);
+  }
+
+  function base64ToBuf(b64) {
+    const bin = atob(b64);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    return bytes.buffer;
+  }
 
   class CryptoVaultManager {
     constructor() {
-      this.sessionKey = null;
-      this.decryptedData = null;
+      this.cryptoKey = null;
       this.isUnlocked = false;
-      this.autoLockTimer = null;
       this.onLockCallback = null;
-      this.prefs = this.loadPublicPrefs();
-      this._bindActivityListeners();
+      this.inactivityTimer = null;
+      this.lastActivityStamp = 0;
+      this.db = null;
+
+      this.vaultData = {
+        apiKey: '',
+        sessions: [],
+        finalizedReferences: [],
+        customRules: [],
+        customPiiTerms: []
+      };
+
+      this._bindDeskActivityListeners();
     }
 
-    loadPublicPrefs() {
-      try {
-        const raw = localStorage.getItem(STORAGE_KEY_PREFS);
-        return raw
-          ? JSON.parse(raw)
-          : { piiEnabled: true, autoLockMinutes: 15, customPiiTerms: [] };
-      } catch (_) {
-        return { piiEnabled: true, autoLockMinutes: 15, customPiiTerms: [] };
-      }
-    }
-
-    savePublicPrefs() {
-      localStorage.setItem(STORAGE_KEY_PREFS, JSON.stringify(this.prefs));
-    }
-
-    hasExistingVault() {
-      return Boolean(localStorage.getItem(STORAGE_KEY_VAULT));
+    async init() {
+      this.db = await new Promise((resolve, reject) => {
+        const req = indexedDB.open(ENCRYPTED_DB_NAME, 1);
+        req.onupgradeneeded = (e) => {
+          const db = e.target.result;
+          if (!db.objectStoreNames.contains(ENCRYPTED_STORE)) {
+            db.createObjectStore(ENCRYPTED_STORE, { keyPath: 'id' });
+          }
+        };
+        req.onsuccess = (e) => resolve(e.target.result);
+        req.onerror = (e) => reject(e.target.error);
+      });
     }
 
     setOnLockCallback(fn) {
       this.onLockCallback = fn;
     }
 
-    _arrayBufferToBase64(buffer) {
-      const bytes = new Uint8Array(buffer);
-      let binary = '';
-      for (let i = 0; i < bytes.byteLength; i++) {
-        binary += String.fromCharCode(bytes[i]);
-      }
-      return btoa(binary);
+    hasExistingVault() {
+      return Boolean(localStorage.getItem(META_STORAGE_KEY));
     }
 
-    _base64ToArrayBuffer(base64) {
-      const binary = atob(base64);
-      const bytes = new Uint8Array(binary.length);
-      for (let i = 0; i < binary.length; i++) {
-        bytes[i] = binary.charCodeAt(i);
+    getLockoutRemainingSeconds() {
+      try {
+        const raw = JSON.parse(localStorage.getItem(LOCKOUT_STORAGE_KEY) || '{}');
+        if (!raw.lockedUntil) return 0;
+        const diff = Math.ceil((raw.lockedUntil - Date.now()) / 1000);
+        return diff > 0 ? diff : 0;
+      } catch (_) {
+        return 0;
       }
-      return bytes.buffer;
     }
 
-    async _deriveKey(pin, saltBuffer) {
+    _recordFailedPinAttempt() {
+      try {
+        const raw = JSON.parse(localStorage.getItem(LOCKOUT_STORAGE_KEY) || '{"fails":0}');
+        const fails = (raw.fails || 0) + 1;
+        let lockSeconds = 0;
+        if (fails === 3) lockSeconds = 30;
+        else if (fails === 4) lockSeconds = 120;
+        else if (fails >= 5) lockSeconds = 600;
+
+        localStorage.setItem(
+          LOCKOUT_STORAGE_KEY,
+          JSON.stringify({
+            fails,
+            lockedUntil: lockSeconds > 0 ? Date.now() + lockSeconds * 1000 : 0
+          })
+        );
+      } catch (_) {}
+    }
+
+    _clearFailedPinAttempts() {
+      localStorage.removeItem(LOCKOUT_STORAGE_KEY);
+    }
+
+    async _deriveAesKey(pin, saltBuf) {
       const enc = new TextEncoder();
       const keyMaterial = await crypto.subtle.importKey(
         'raw',
@@ -76,8 +121,8 @@
       return crypto.subtle.deriveKey(
         {
           name: 'PBKDF2',
-          salt: saltBuffer,
-          iterations: 150000,
+          salt: saltBuf,
+          iterations: PBKDF2_ITERATIONS,
           hash: 'SHA-256'
         },
         keyMaterial,
@@ -87,244 +132,245 @@
       );
     }
 
+    async _encryptObject(obj, key) {
+      const iv = crypto.getRandomValues(new Uint8Array(12));
+      const encoded = new TextEncoder().encode(JSON.stringify(obj));
+      const cipherBuf = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, encoded);
+      return {
+        iv: bufToBase64(iv.buffer),
+        ciphertext: bufToBase64(cipherBuf)
+      };
+    }
+
+    async _decryptObject(payload, key) {
+      const iv = new Uint8Array(base64ToBuf(payload.iv));
+      const cipherBuf = base64ToBuf(payload.ciphertext);
+      const plainBuf = await crypto.subtle.decrypt({ name: 'AES-GCM', iv }, key, cipherBuf);
+      return JSON.parse(new TextDecoder().decode(plainBuf));
+    }
+
+    async _writeEncryptedBlob(id, encryptedPayload) {
+      return new Promise((resolve, reject) => {
+        const tx = this.db.transaction(ENCRYPTED_STORE, 'readwrite');
+        tx.objectStore(ENCRYPTED_STORE).put({ id, ...encryptedPayload });
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error);
+      });
+    }
+
+    async _readEncryptedBlob(id) {
+      return new Promise((resolve, reject) => {
+        const tx = this.db.transaction(ENCRYPTED_STORE, 'readonly');
+        const req = tx.objectStore(ENCRYPTED_STORE).get(id);
+        req.onsuccess = () => resolve(req.result || null);
+        req.onerror = () => reject(req.error);
+      });
+    }
+
     async setupNewVault(pin, initialApiKey = '') {
       if (!/^\d{4,6}$/.test(pin)) {
         throw new Error('PIN must be 4 to 6 numeric digits.');
       }
-
       const salt = crypto.getRandomValues(new Uint8Array(16));
-      const key = await this._deriveKey(pin, salt.buffer);
+      const key = await this._deriveAesKey(pin, salt.buffer);
+      const verifier = await this._encryptObject({ check: 'OFFICEVAULT_VERIFIED_V2' }, key);
 
-      this.sessionKey = key;
-      this.decryptedData = {
-        magic: MAGIC_HEADER,
-        apiKey: (initialApiKey || '').trim(),
-        createdAt: new Date().toISOString()
-      };
+      localStorage.setItem(
+        META_STORAGE_KEY,
+        JSON.stringify({
+          salt: bufToBase64(salt.buffer),
+          iterations: PBKDF2_ITERATIONS,
+          verifier
+        })
+      );
+
+      this.cryptoKey = key;
       this.isUnlocked = true;
+      this.vaultData = {
+        apiKey: (initialApiKey || '').trim(),
+        sessions: [],
+        finalizedReferences: [],
+        customRules: [],
+        customPiiTerms: []
+      };
 
-      await this._persistEncryptedPayload(salt.buffer);
-      this.resetAutoLockTimer();
-      return true;
+      await this.persistVaultData();
+      this._clearFailedPinAttempts();
+      this._resetInactivityTimer();
     }
 
     async unlockVault(pin) {
-      const raw = localStorage.getItem(STORAGE_KEY_VAULT);
-      if (!raw) {
-        throw new Error('No encrypted vault found. Please set up a new PIN.');
+      const remaining = this.getLockoutRemainingSeconds();
+      if (remaining > 0) {
+        throw new Error(`Too many wrong PIN attempts. Locked for ${remaining}s.`);
       }
 
-      const parsed = JSON.parse(raw);
-      const saltBuf = this._base64ToArrayBuffer(parsed.salt);
-      const ivBuf = this._base64ToArrayBuffer(parsed.iv);
-      const cipherBuf = this._base64ToArrayBuffer(parsed.ciphertext);
-
-      const key = await this._deriveKey(pin, saltBuf);
+      const rawMeta = localStorage.getItem(META_STORAGE_KEY);
+      if (!rawMeta) throw new Error('Vault not initialized.');
+      const meta = JSON.parse(rawMeta);
 
       try {
-        const plainBuf = await crypto.subtle.decrypt(
-          { name: 'AES-GCM', iv: new Uint8Array(ivBuf) },
-          key,
-          cipherBuf
-        );
-        const dec = new TextDecoder();
-        const payload = JSON.parse(dec.decode(plainBuf));
-        if (payload.magic !== MAGIC_HEADER) {
-          throw new Error('Invalid PIN.');
+        const key = await this._deriveAesKey(pin, base64ToBuf(meta.salt));
+        const checkObj = await this._decryptObject(meta.verifier, key);
+        if (checkObj.check !== 'OFFICEVAULT_VERIFIED_V2') {
+          throw new Error('Invalid PIN');
         }
 
-        this.sessionKey = key;
-        this.decryptedData = payload;
+        const storedBlob = await this._readEncryptedBlob('main_vault');
+        if (storedBlob) {
+          const decrypted = await this._decryptObject(storedBlob, key);
+          this.vaultData = {
+            apiKey: decrypted.apiKey || '',
+            sessions: Array.isArray(decrypted.sessions) ? decrypted.sessions : [],
+            finalizedReferences: Array.isArray(decrypted.finalizedReferences)
+              ? decrypted.finalizedReferences
+              : [],
+            customRules: Array.isArray(decrypted.customRules) ? decrypted.customRules : [],
+            customPiiTerms: Array.isArray(decrypted.customPiiTerms) ? decrypted.customPiiTerms : []
+          };
+        }
+
+        this.cryptoKey = key;
         this.isUnlocked = true;
-        this.resetAutoLockTimer();
-        return true;
+        this._clearFailedPinAttempts();
+        this._resetInactivityTimer();
       } catch (_) {
-        throw new Error('Incorrect Session PIN. Unable to decrypt local vault.');
+        this._recordFailedPinAttempt();
+        const lockSecs = this.getLockoutRemainingSeconds();
+        if (lockSecs > 0) {
+          throw new Error(`Incorrect PIN. Vault locked for ${lockSecs} seconds.`);
+        }
+        throw new Error('Incorrect Session PIN.');
       }
     }
 
-    async _persistEncryptedPayload(existingSaltBuffer = null) {
-      if (!this.sessionKey || !this.decryptedData) {
-        throw new Error('Vault is locked.');
-      }
+    async persistVaultData() {
+      if (!this.isUnlocked || !this.cryptoKey) return;
+      // Strip transient image preview URLs before encrypting to keep vault compact & fast
+      const cleanSessions = (this.vaultData.sessions || []).slice(0, 35).map((s) => ({
+        ...s,
+        messages: (s.messages || []).map((m) => ({
+          ...m,
+          images: (m.images || []).map((img) => ({ name: img.name, mimeType: img.mimeType }))
+        }))
+      }));
 
-      const existingRaw = localStorage.getItem(STORAGE_KEY_VAULT);
-      const saltBuf = existingSaltBuffer
-        ? existingSaltBuffer
-        : existingRaw
-        ? this._base64ToArrayBuffer(JSON.parse(existingRaw).salt)
-        : crypto.getRandomValues(new Uint8Array(16)).buffer;
+      const payloadToEncrypt = {
+        ...this.vaultData,
+        sessions: cleanSessions
+      };
 
-      const iv = crypto.getRandomValues(new Uint8Array(12));
-      const enc = new TextEncoder();
-      const plainBytes = enc.encode(JSON.stringify(this.decryptedData));
-
-      const cipherBuf = await crypto.subtle.encrypt(
-        { name: 'AES-GCM', iv },
-        this.sessionKey,
-        plainBytes
-      );
-
-      localStorage.setItem(
-        STORAGE_KEY_VAULT,
-        JSON.stringify({
-          salt: this._arrayBufferToBase64(saltBuf),
-          iv: this._arrayBufferToBase64(iv.buffer),
-          ciphertext: this._arrayBufferToBase64(cipherBuf)
-        })
-      );
-    }
-
-    getApiKey() {
-      if (!this.isUnlocked || !this.decryptedData) return '';
-      return this.decryptedData.apiKey || '';
-    }
-
-    async setApiKey(newApiKey) {
-      if (!this.isUnlocked || !this.decryptedData) {
-        throw new Error('Unlock the vault before saving your API key.');
-      }
-      this.decryptedData.apiKey = (newApiKey || '').trim();
-      await this._persistEncryptedPayload();
+      const encrypted = await this._encryptObject(payloadToEncrypt, this.cryptoKey);
+      await this._writeEncryptedBlob('main_vault', encrypted);
     }
 
     lockVault() {
-      this.sessionKey = null;
-      this.decryptedData = null;
+      this.cryptoKey = null;
       this.isUnlocked = false;
-      if (this.autoLockTimer) {
-        clearTimeout(this.autoLockTimer);
-        this.autoLockTimer = null;
+      this.vaultData = {
+        apiKey: '',
+        sessions: [],
+        finalizedReferences: [],
+        customRules: [],
+        customPiiTerms: []
+      };
+      if (this.inactivityTimer) {
+        clearTimeout(this.inactivityTimer);
+        this.inactivityTimer = null;
       }
+      document.body.classList.add('vault-locked');
       if (typeof this.onLockCallback === 'function') {
         this.onLockCallback();
       }
     }
 
-    resetAutoLockTimer() {
-      if (this.autoLockTimer) {
-        clearTimeout(this.autoLockTimer);
-        this.autoLockTimer = null;
-      }
-      const mins = Number(this.prefs.autoLockMinutes || 0);
-      if (this.isUnlocked && mins > 0) {
-        this.autoLockTimer = setTimeout(() => {
-          this.lockVault();
-        }, mins * 60 * 1000);
-      }
-    }
+    _bindDeskActivityListeners() {
+      const handleActivity = () => {
+        if (!this.isUnlocked) return;
+        const now = Date.now();
+        if (now - this.lastActivityStamp < 400) return;
+        this.lastActivityStamp = now;
+        this._resetInactivityTimer();
+      };
 
-    _bindActivityListeners() {
-      ['mousemove', 'keydown', 'click', 'scroll'].forEach((evt) => {
-        window.addEventListener(
-          evt,
-          () => {
-            if (this.isUnlocked) {
-              this.resetAutoLockTimer();
-            }
-          },
-          { passive: true }
-        );
+      ['mousemove', 'mousedown', 'keydown', 'scroll', 'touchstart'].forEach((evt) => {
+        window.addEventListener(evt, handleActivity, { passive: true });
       });
     }
 
-    isPiiShieldEnabled() {
-      return Boolean(this.prefs.piiEnabled);
+    _resetInactivityTimer() {
+      if (this.inactivityTimer) clearTimeout(this.inactivityTimer);
+      if (!this.isUnlocked) return;
+      this.inactivityTimer = setTimeout(() => {
+        if (this.isUnlocked) {
+          this.lockVault();
+        }
+      }, INACTIVITY_TIMEOUT_MS);
     }
 
-    setPiiShieldEnabled(flag) {
-      this.prefs.piiEnabled = Boolean(flag);
-      this.savePublicPrefs();
+    getApiKey() {
+      return this.vaultData.apiKey || '';
     }
 
-    setAutoLockMinutes(mins) {
-      this.prefs.autoLockMinutes = Number(mins);
-      this.savePublicPrefs();
-      this.resetAutoLockTimer();
-    }
-
-    setCustomPiiTerms(termsArray) {
-      this.prefs.customPiiTerms = (termsArray || [])
-        .map((t) => t.trim())
-        .filter((t) => t.length >= 3);
-      this.savePublicPrefs();
+    async setApiKey(newKey) {
+      this.vaultData.apiKey = (newKey || '').trim();
+      await this.persistVaultData();
     }
 
     getCustomPiiTerms() {
-      return this.prefs.customPiiTerms || [];
+      return this.vaultData.customPiiTerms || [];
+    }
+
+    async setCustomPiiTerms(terms) {
+      this.vaultData.customPiiTerms = Array.isArray(terms) ? terms : [];
+      await this.persistVaultData();
     }
 
     /**
-     * Masks personal identifiers (emails, phones, PAN, 12-digit gov IDs, custom terms)
-     * while strictly preserving CIDCO file numbers, plot numbers, BR numbers, C/ & N/ refs,
-     * and rupee amounts.
+     * Always-on local PII scrubber: replaces Aadhaar, PAN, Indian mobile numbers,
+     * email addresses, and user-defined sensitive terms with reversible placeholders
+     * before any prompt is transmitted to Gemini.
      */
-    maskText(text) {
-      if (!text || !this.isPiiShieldEnabled()) {
-        return { maskedText: text, tokenMap: {}, count: 0 };
-      }
-
-      let masked = text;
+    maskText(inputText) {
+      let text = String(inputText || '');
       const tokenMap = {};
       let counter = 1;
 
-      const replaceWithToken = (match, prefix) => {
-        for (const [existingToken, existingVal] of Object.entries(tokenMap)) {
-          if (existingVal === match) return existingToken;
-        }
-        const token = `[${prefix}_${counter++}]`;
-        tokenMap[token] = match;
-        return token;
+      const replaceWithToken = (regex, label) => {
+        text = text.replace(regex, (match) => {
+          const token = `[${label}_${counter++}]`;
+          tokenMap[token] = match;
+          return token;
+        });
       };
 
-      // 1. Custom dictionary entries (longest first)
-      const customTerms = [...this.getCustomPiiTerms()].sort((a, b) => b.length - a.length);
-      for (const term of customTerms) {
-        const escaped = term.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-        const re = new RegExp(escaped, 'gi');
-        masked = masked.replace(re, (m) => replaceWithToken(m, 'PII_CUSTOM'));
+      // Custom sensitive terms first
+      for (const term of this.getCustomPiiTerms()) {
+        const clean = (term || '').trim();
+        if (clean.length >= 3) {
+          const escaped = clean.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+          replaceWithToken(new RegExp(escaped, 'gi'), 'CONFIDENTIAL_TERM');
+        }
       }
 
-      // 2. Email addresses
-      masked = masked.replace(
-        /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g,
-        (m) => replaceWithToken(m, 'PII_EMAIL')
-      );
+      // Aadhaar (12-digit with optional spaces/hyphens)
+      replaceWithToken(/\b\d{4}[\s-]?\d{4}[\s-]?\d{4}\b/g, 'AADHAAR_ID');
+      // PAN Card (ABCDE1234F)
+      replaceWithToken(/\b[A-Z]{5}\d{4}[A-Z]\b/g, 'PAN_ID');
+      // Indian Mobile Numbers (+91 or 10-digit starting 6-9)
+      replaceWithToken(/(?:\+91[\s-]?)?[6-9]\d{9}\b/g, 'MOBILE_NO');
+      // Email Addresses
+      replaceWithToken(/\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g, 'EMAIL_ID');
 
-      // 3. Indian PAN numbers (e.g., ABCDE1234F)
-      masked = masked.replace(
-        /\b[A-Z]{5}[0-9]{4}[A-Z]\b/g,
-        (m) => replaceWithToken(m, 'PII_PAN')
-      );
-
-      // 4. 12-digit numeric government IDs (only when not preceded by CIDCO File/BR/Scheme/Receipt markers)
-      masked = masked.replace(
-        /(?<!(?:File|BR|Scheme|Receipt|Challan|DD|UTR|Ref|No\.?)\s*[:\-]?\s*)\b\d{4}[\s-]?\d{4}[\s-]?\d{4}\b/gi,
-        (m) => replaceWithToken(m, 'PII_GOV_ID')
-      );
-
-      // 5. Indian Mobile Numbers (+91 or 10 digits starting with 6-9)
-      masked = masked.replace(
-        /(?:\+91[\s-]?)?\b[6-9]\d{9}\b/g,
-        (m) => replaceWithToken(m, 'PII_PHONE')
-      );
-
-      return {
-        maskedText: masked,
-        tokenMap,
-        count: Object.keys(tokenMap).length
-      };
+      return { maskedText: text, tokenMap };
     }
 
-    unmaskText(text, tokenMap) {
-      if (!text || !tokenMap || Object.keys(tokenMap).length === 0) {
-        return text;
+    unmaskText(outputText, tokenMap) {
+      let result = String(outputText || '');
+      for (const [token, original] of Object.entries(tokenMap || {})) {
+        result = result.split(token).join(original);
       }
-      let restored = text;
-      for (const [token, originalValue] of Object.entries(tokenMap)) {
-        restored = restored.split(token).join(originalValue);
-      }
-      return restored;
+      return result;
     }
   }
 
