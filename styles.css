@@ -38,6 +38,10 @@ body.vault-locked #appShell {
   filter: blur(28px);
 }
 
+body:not(.vault-locked) .lock-curtain {
+  display: none !important;
+}
+
 .lock-curtain {
   position: fixed;
   inset: 0;
