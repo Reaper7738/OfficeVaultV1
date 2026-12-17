@@ -1,9 +1,9 @@
 /**
  * cidco-brain.js
- * Zero-Leakage Administrative Brain Manager:
- * - Zero hardcoded internal CIDCO circulars, BR numbers, or officer names in public GitHub code
- * - All Finalized Drafts & Custom Rules are stored inside OfficeCryptoVault (AES-256-GCM encrypted)
- * - Saving a Finalized Draft executes strictly locally with ZERO Gemini API credits
+ * Zero-Leakage Administrative Brain Manager (Update 3):
+ * - Zero hardcoded internal circulars, BR numbers, or officer names in public GitHub code
+ * - Strips stray Markdown asterisks (**, *, #, `) from saved Finalized Draft titles
+ * - Provides extractSubjectHeader() so Vault matching checks ONLY title/category/Subject/File No.
  */
 
 (function (global) {
@@ -113,27 +113,52 @@ Accordingly, [operative direction / decision].
       return 'English';
     }
 
+    cleanTitleLine(rawLine) {
+      return String(rawLine || '')
+        .replace(/[`*_#]+/g, '')
+        .replace(/\s+/g, ' ')
+        .trim();
+    }
+
     extractSuggestedTitle(content, fallback = 'Finalized Official Draft') {
-      const lines = (content || '')
+      const lines = String(content || '')
         .split('\n')
-        .map((l) => l.replace(/^[#*\-\s]+/, '').trim())
+        .map((l) => this.cleanTitleLine(l))
         .filter(Boolean);
-      const subLine = lines.find((l) => /^(subject|विषय)\s*:/i.test(l));
-      if (subLine) return subLine.slice(0, 90);
-      return lines[0] ? lines[0].slice(0, 90) : fallback;
+      const subLine = lines.find((l) => /^(subject|sub\.?|विषय)\s*:/i.test(l));
+      if (subLine) return subLine.slice(0, 95);
+      return lines[0] ? lines[0].slice(0, 95) : fallback;
     }
 
     /**
-     * Saves a Finalized Draft directly into the AES-256-GCM encrypted vault.
-     * Executes 100% locally with ZERO Gemini API calls (0 credits).
+     * Extracts ONLY title/header/Subject/File No. lines from a saved Finalized Draft
+     * so stray numbers buried in body text never cause false-positive matches.
      */
+    extractSubjectHeader(content) {
+      const headChunk = String(content || '').slice(0, 950);
+      const lines = headChunk
+        .split('\n')
+        .map((l) => this.cleanTitleLine(l))
+        .filter(Boolean);
+
+      const headerLines = lines.filter((l) =>
+        /^(file\s*no\.?|ref\.?|references|subject|sub\.?|विषय|संदर्भ)\s*:?/i.test(l)
+      );
+      if (headerLines.length > 0) {
+        return headerLines.join(' ').slice(0, 400);
+      }
+      return lines.slice(0, 2).join(' ').slice(0, 300);
+    }
+
     async saveFinalizedReference({ title, category = 'Office Notings', content, sourceFileName = '' }) {
       const cleanContent = (content || '').trim();
       if (!cleanContent) throw new Error('Cannot save empty draft content.');
 
+      const cleanedTitle = this.cleanTitleLine(title) || this.extractSuggestedTitle(cleanContent);
+
       const entry = {
         id: 'fin_' + Date.now() + '_' + Math.random().toString(36).slice(2, 7),
-        title: (title || '').trim() || this.extractSuggestedTitle(cleanContent),
+        title: cleanedTitle,
         category,
         language: this._detectLanguage(cleanContent),
         content: cleanContent,
@@ -141,8 +166,7 @@ Accordingly, [operative direction / decision].
         savedAt: new Date().toISOString()
       };
 
-      const list = global.OfficeCryptoVault.vaultData.finalizedReferences;
-      list.unshift(entry);
+      global.OfficeCryptoVault.vaultData.finalizedReferences.unshift(entry);
       await global.OfficeCryptoVault.persistVaultData();
       this._notifyChange();
       return entry;
@@ -224,7 +248,7 @@ Draft clean, ready-to-print official notes and letters directly without conversa
         if (ref && ref.content && !existingIds.has(ref.id)) {
           global.OfficeCryptoVault.vaultData.finalizedReferences.push({
             id: ref.id || 'fin_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6),
-            title: ref.title || this.extractSuggestedTitle(ref.content),
+            title: this.cleanTitleLine(ref.title) || this.extractSuggestedTitle(ref.content),
             category: ref.category || 'Office Notings',
             language: ref.language || this._detectLanguage(ref.content),
             content: ref.content,
