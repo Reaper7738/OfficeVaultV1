@@ -11,6 +11,7 @@
   <title>OfficeVault AI — Secure Administrative Drafting</title>
   <link rel="stylesheet" href="styles.css" />
   <script src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.2/jszip.min.js" defer></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js" defer></script>
   <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js" defer></script>
   <script src="https://cdnjs.cloudflare.com/ajax/libs/marked/15.0.7/marked.min.js" defer></script>
   <script src="crypto-vault.js" defer></script>
@@ -20,7 +21,7 @@
   <script src="app.js" defer></script>
 </head>
 <body class="vault-locked">
-  <!-- Full-Blur 30-Second Inactivity Privacy Lock Curtain -->
+  <!-- Full-Blur 2-Minute Inactivity Privacy Lock Curtain -->
   <div id="pinModal" class="lock-curtain" role="dialog" aria-modal="true" aria-labelledby="pinModalTitle">
     <div class="lock-card">
       <div class="lock-shield-icon">🛡️</div>
@@ -69,7 +70,7 @@
       </form>
 
       <p class="security-footnote">
-        AES-256-GCM (600,000 PBKDF2 iterations) • Auto-locks after 30s inactivity • Zero cloud storage
+        AES-256-GCM (600,000 PBKDF2 iterations) • Auto-locks after 2 min inactivity • Zero cloud storage
       </p>
     </div>
   </div>
@@ -138,6 +139,8 @@
             <div id="indexProgressBar" class="progress-fill" style="width: 0%"></div>
           </div>
 
+          <div id="pdfEnrichStatus" class="enrich-status hidden"></div>
+
           <div id="categoryChips" class="category-chips"></div>
 
           <div class="btn-row-2">
@@ -149,7 +152,7 @@
             </button>
           </div>
           <button type="button" id="changeFolderBtn" class="btn btn-ghost btn-xs btn-full">
-            Switch Folder
+            Switch / Rescan Folder
           </button>
         </div>
       </section>
@@ -226,7 +229,7 @@
           <button type="button" class="cat-tab" data-category="Board Notes">Board Notes</button>
         </div>
 
-        <!-- Expandable In-Chat Search Bar -->
+        <!-- Expandable In-Chat Search Bar With Match Jump -->
         <div id="workspaceSearchBar" class="workspace-search-bar hidden">
           <span>🔍</span>
           <input
@@ -234,6 +237,11 @@
             id="workspaceSearchInput"
             placeholder="Search plot no., scheme, file no., or keyword across all tabs..."
           />
+          <span id="searchMatchCount" class="search-count hidden"></span>
+          <div class="search-nav">
+            <button type="button" id="searchPrevBtn" class="icon-btn btn-xs" title="Previous Match (Shift+Enter)">▲</button>
+            <button type="button" id="searchNextBtn" class="icon-btn btn-xs" title="Next Match (Enter)">▼</button>
+          </div>
           <button type="button" id="clearWorkspaceSearchBtn" class="btn btn-ghost btn-xs">
             Close
           </button>
@@ -246,7 +254,7 @@
           <div class="welcome-shield">🛡️</div>
           <h1>OfficeVault AI</h1>
           <p class="welcome-sub">
-            Zero-backend encrypted drafting desk. Paste a noting photo (<code>Ctrl+V</code>), pick a specific archive file, or save approved drafts directly to your encrypted vault with zero extra API credits.
+            Zero-backend encrypted drafting desk. Paste a noting photo (<code>Ctrl+V</code>) and let folder-aware retrieval locate the case files automatically—or save approved drafts directly to your encrypted vault with zero extra API credits.
           </p>
 
           <div class="starter-grid">
@@ -310,7 +318,7 @@
             type="button"
             id="pickArchiveFileBtn"
             class="btn btn-secondary btn-xs"
-            title="Pick a specific file from your local folder catalog"
+            title="Optional: manually pin a specific file from your local folder catalog"
           >
             🔍 Pick File
           </button>
@@ -418,7 +426,6 @@
       </div>
 
       <div class="modal-body">
-        <!-- Tab 1: Finalized Drafts -->
         <div id="tabFinalizedVault" class="tab-panel">
           <div class="panel-top-row">
             <span class="muted-text">High-priority approved templates stored locally in AES-256-GCM encryption.</span>
@@ -446,7 +453,6 @@
           <div id="finalizedList" class="vault-list"></div>
         </div>
 
-        <!-- Tab 2: User-Fed Rules & Circulars (Zero Hardcoded Secrets on GitHub) -->
         <div id="tabCustomRules" class="tab-panel hidden">
           <div class="panel-top-row">
             <span class="muted-text">Add your department's internal circulars, BR numbers, designations, or phrasing rules privately here.</span>
@@ -476,7 +482,6 @@
           <div id="customRulesList" class="vault-list"></div>
         </div>
 
-        <!-- Tab 3: Generic Base Formatting Rules -->
         <div id="tabFormatGuide" class="tab-panel hidden">
           <pre id="formatGuidePreview" class="code-preview"></pre>
         </div>
@@ -512,7 +517,7 @@
           <strong>Active Security Protections:</strong>
           <ul>
             <li>Full AES-256-GCM encryption for API key, tabs, Finalized Drafts &amp; rules</li>
-            <li>Automatic full-blur screen lock after 30 seconds of inactivity</li>
+            <li>Automatic full-blur screen lock after 2 minutes of inactivity</li>
             <li>Always-on local PII scrubber (Aadhaar, PAN, Mobile, Email, Custom terms)</li>
           </ul>
         </div>
