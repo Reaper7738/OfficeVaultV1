@@ -31,7 +31,7 @@ body {
   display: none !important;
 }
 
-/* Full-Blur 30-Second Inactivity Privacy Lock */
+/* Full-Blur 2-Minute Inactivity Privacy Lock */
 body.vault-locked #appShell {
   visibility: hidden !important;
   pointer-events: none !important;
@@ -224,6 +224,12 @@ body.vault-locked #appShell {
   height: 100%;
   background: var(--accent);
   transition: width 0.25s ease;
+}
+
+.enrich-status {
+  font-size: 10.5px;
+  color: #93c5fd;
+  line-height: 1.3;
 }
 
 .category-chips {
@@ -445,6 +451,34 @@ body.vault-locked #appShell {
   color: var(--text-primary);
   font-size: 12.5px;
   outline: none;
+  padding: 2px 4px;
+}
+
+.search-count {
+  font-size: 11.5px;
+  color: #93c5fd;
+  white-space: nowrap;
+}
+
+.search-nav {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+}
+
+/* Search Highlight Marks */
+mark.search-hit {
+  background: rgba(250, 204, 21, 0.35);
+  color: #fef08a;
+  border-radius: 3px;
+  padding: 0 2px;
+}
+
+mark.search-hit.active-hit {
+  background: #f59e0b;
+  color: #0b1220;
+  font-weight: 600;
+  box-shadow: 0 0 0 2px rgba(245, 158, 11, 0.5);
 }
 
 .model-select {
@@ -535,6 +569,19 @@ body.vault-locked #appShell {
 .msg-meta {
   font-size: 11px;
   color: var(--text-muted);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.msg-meta-note {
+  font-size: 10.5px;
+  color: #93c5fd;
+  background: rgba(59, 130, 246, 0.12);
+  border: 1px solid rgba(59, 130, 246, 0.3);
+  border-radius: 999px;
+  padding: 1px 7px;
 }
 
 .msg-bubble {
@@ -638,6 +685,11 @@ body.vault-locked #appShell {
 .precedent-pill.vault-hit {
   border-color: rgba(245, 158, 11, 0.5);
   color: #fcd34d;
+}
+
+.precedent-pill.folder-hit {
+  border-color: rgba(16, 185, 129, 0.45);
+  color: #a7f3d0;
 }
 
 .msg-actions {
