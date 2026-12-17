@@ -1,11 +1,6 @@
 /**
  * app.js
- * Main UI Controller for OfficeVault AI (Update 3):
- * - Auto-checks granted folder read permission on unlock (skips manual Reconnect when active)
- * - Automatic folder-aware retrieval + Tab-level Case Lock + Follow-Up Edit Lock (0 files fetched)
- * - XSS-safe in-chat search highlighting (<mark>) with auto-scroll & ▲/▼ match jumping
- * - Zero toggle buttons + Quick-Label "⭐ Save as Finalized Draft" (0 API credits)
- * - Clean background PDF header enrichment indicator (pauses cleanly when vault locks)
+ * Main UI Controller for OfficeVault AI (Update 3 - Hardened Login)
  */
 
 (function () {
@@ -21,7 +16,8 @@
     pinnedArchiveFiles: [],
     quickSaveDraftSourceText: '',
     isGenerating: false,
-    isIndexPaused: false
+    isIndexPaused: false,
+    isUnlocking: false
   };
 
   const $ = (id) => document.getElementById(id);
@@ -91,17 +87,25 @@
     }, 3400);
   }
 
+  function showPinError(msg) {
+    const errEl = $('pinError');
+    if (!errEl) return;
+    errEl.textContent = msg;
+    errEl.classList.remove('hidden');
+  }
+
   function getSessions() {
-    return window.OfficeCryptoVault.vaultData.sessions || [];
+    return window.OfficeCryptoVault?.vaultData?.sessions || [];
   }
 
   function getActiveSession() {
-    const sessions = getSessions();
-    return sessions.find((s) => s.id === state.activeSessionId) || null;
+    return getSessions().find((s) => s.id === state.activeSessionId) || null;
   }
 
   async function saveSessions() {
-    await window.OfficeCryptoVault.persistVaultData();
+    if (window.OfficeCryptoVault?.isUnlocked) {
+      await window.OfficeCryptoVault.persistVaultData();
+    }
   }
 
   function createNewTab(category = null) {
@@ -127,7 +131,7 @@
     renderPinnedArchiveFiles();
     renderTabsAndHistory();
     renderActiveMessages();
-    $('promptInput').focus();
+    $('promptInput')?.focus();
   }
 
   function closeTab(sessionId) {
@@ -135,9 +139,8 @@
     window.OfficeCryptoVault.vaultData.sessions = list;
 
     if (state.activeSessionId === sessionId) {
-      if (list.length > 0) {
-        state.activeSessionId = list[0].id;
-      } else {
+      if (list.length > 0) state.activeSessionId = list[0].id;
+      else {
         createNewTab();
         return;
       }
@@ -172,8 +175,9 @@
   function renderTabsAndHistory() {
     const tabsBar = $('workspaceTabsBar');
     const historyList = $('chatHistoryList');
-    const filtered = getFilteredSessions();
+    if (!tabsBar || !historyList) return;
 
+    const filtered = getFilteredSessions();
     tabsBar.innerHTML = '';
     historyList.innerHTML = '';
 
@@ -238,7 +242,9 @@
       countEl.classList.add('hidden');
     }
 
-    const marks = $('messagesContainer').querySelectorAll('mark.search-hit');
+    const container = $('messagesContainer');
+    if (!container) return;
+    const marks = container.querySelectorAll('mark.search-hit');
     marks.forEach((mark) => {
       const parent = mark.parentNode;
       if (!parent) return;
@@ -326,9 +332,7 @@
 
     const bubbles = $('messagesContainer').querySelectorAll('.msg-bubble');
     const allHits = [];
-    bubbles.forEach((b) => {
-      allHits.push(...highlightTextInElement(b, q));
-    });
+    bubbles.forEach((b) => allHits.push(...highlightTextInElement(b, q)));
 
     state.searchHitElements = allHits;
     if (allHits.length > 0 && jumpToFirst) {
@@ -343,6 +347,7 @@
 
   function renderActiveMessages() {
     const container = $('messagesContainer');
+    if (!container) return;
     const session = getActiveSession();
 
     if (!session || session.messages.length === 0) {
@@ -532,6 +537,7 @@
 
   function renderAttachments() {
     const bar = $('attachmentPreviewBar');
+    if (!bar) return;
     bar.innerHTML = '';
     if (state.pendingAttachments.length === 0) {
       bar.classList.add('hidden');
@@ -566,6 +572,7 @@
 
   function renderPinnedArchiveFiles() {
     const bar = $('pinnedArchiveBar');
+    if (!bar) return;
     bar.innerHTML = '';
     if (state.pinnedArchiveFiles.length === 0) {
       bar.classList.add('hidden');
@@ -648,7 +655,7 @@
     renderAttachments();
   }
 
-  /* ================= Send & Generate (With Follow-Up Edit Lock & Folder Lock) ================= */
+  /* ================= Send & Generate (Follow-Up Edit Lock & Folder Lock) ================= */
 
   async function handleSendPrompt() {
     if (state.isGenerating) return;
@@ -860,12 +867,12 @@
   /* ================= Vault Inspector Rendering ================= */
 
   function renderVaultStats() {
-    const fCount = window.OfficeCidcoBrain.finalizedReferences.length;
-    const rCount = window.OfficeCidcoBrain.customRules.length;
-    $('vaultCountBadge').textContent = String(fCount);
-    $('ruleCountBadge').textContent = String(rCount);
-    $('tabFinalizedCount').textContent = String(fCount);
-    $('tabRulesCount').textContent = String(rCount);
+    const fCount = window.OfficeCidcoBrain?.finalizedReferences?.length || 0;
+    const rCount = window.OfficeCidcoBrain?.customRules?.length || 0;
+    if ($('vaultCountBadge')) $('vaultCountBadge').textContent = String(fCount);
+    if ($('ruleCountBadge')) $('ruleCountBadge').textContent = String(rCount);
+    if ($('tabFinalizedCount')) $('tabFinalizedCount').textContent = String(fCount);
+    if ($('tabRulesCount')) $('tabRulesCount').textContent = String(rCount);
   }
 
   function renderVaultInspector() {
@@ -934,6 +941,7 @@
   }
 
   function bindArchiveWorkerEvents() {
+    if (!window.OfficeRagEngine) return;
     window.OfficeRagEngine.setWorkerEventHandler((msg) => {
       if (msg.type === 'TIER1_PROGRESS') {
         $('indexProgressLabel').textContent = `Discovering ${msg.totalDiscovered.toLocaleString()} files...`;
@@ -969,6 +977,7 @@
 
   function renderCategoryChips(counts) {
     const box = $('categoryChips');
+    if (!box) return;
     box.innerHTML = '';
     Object.entries(counts)
       .slice(0, 5)
@@ -1022,6 +1031,10 @@
   /* ================= Lock Screen & App Boot ================= */
 
   function refreshPinModalUi() {
+    if (!window.OfficeCryptoVault) {
+      showPinError('crypto-vault.js did not load. Please hard-refresh (Ctrl+Shift+R).');
+      return;
+    }
     const hasVault = window.OfficeCryptoVault.hasExistingVault();
     $('pinModalTitle').textContent = hasVault ? 'Unlock OfficeVault AI' : 'Create Session PIN';
     $('pinModalSubtitle').textContent = hasVault
@@ -1029,6 +1042,7 @@
       : 'First-time setup: create a local PIN to encrypt your API key, drafts, and rules with AES-256-GCM.';
     $('pinSetupFields').classList.toggle('hidden', hasVault);
     $('pinSubmitBtn').textContent = hasVault ? 'Unlock Encrypted Vault' : 'Create & Encrypt Vault';
+    $('pinSubmitBtn').disabled = false;
     $('pinInput').value = '';
     $('pinConfirmInput').value = '';
     $('pinError').classList.add('hidden');
@@ -1054,21 +1068,76 @@
       renderActiveMessages();
     }
 
-    const totalCached = await window.OfficeRagEngine.hydrateSearchIndexFromIndexedDb();
-    const autoCheck = await window.OfficeRagEngine.tryAutoReconnectIfGranted();
+    try {
+      if (window.OfficeRagEngine) {
+        const totalCached = await window.OfficeRagEngine.hydrateSearchIndexFromIndexedDb();
+        const autoCheck = await window.OfficeRagEngine.tryAutoReconnectIfGranted();
 
-    if (autoCheck.status === 'ready') {
-      showConnectedArchiveUi(autoCheck.name, 'Connected');
-      $('indexProgressLabel').textContent = `Ready (${totalCached.toLocaleString()} files)`;
-      $('indexPercentLabel').textContent = '100%';
-      $('indexProgressBar').style.width = '100%';
-    } else if (autoCheck.status === 'scanning') {
-      showConnectedArchiveUi(autoCheck.name, 'Indexing');
-    } else if (autoCheck.status === 'prompt') {
-      $('reconnectFolderBtn').classList.remove('hidden');
-      $('reconnectFolderBtn').textContent = `↻ Reconnect "${autoCheck.name}"`;
-      if (totalCached > 0) {
-        $('archiveModeBadge').textContent = `${totalCached.toLocaleString()} Cached`;
+        if (autoCheck.status === 'ready') {
+          showConnectedArchiveUi(autoCheck.name, 'Connected');
+          $('indexProgressLabel').textContent = `Ready (${totalCached.toLocaleString()} files)`;
+          $('indexPercentLabel').textContent = '100%';
+          $('indexProgressBar').style.width = '100%';
+        } else if (autoCheck.status === 'scanning') {
+          showConnectedArchiveUi(autoCheck.name, 'Indexing');
+        } else if (autoCheck.status === 'prompt') {
+          $('reconnectFolderBtn').classList.remove('hidden');
+          $('reconnectFolderBtn').textContent = `↻ Reconnect "${autoCheck.name}"`;
+          if (totalCached > 0) {
+            $('archiveModeBadge').textContent = `${totalCached.toLocaleString()} Cached`;
+          }
+        }
+      }
+    } catch (err) {
+      showToast('Vault unlocked, but local folder check failed: ' + (err.message || err), true);
+    }
+  }
+
+  async function handlePinSubmit(e) {
+    if (e && typeof e.preventDefault === 'function') e.preventDefault();
+    if (state.isUnlocking) return;
+
+    $('pinError').classList.add('hidden');
+
+    if (!window.OfficeCryptoVault) {
+      showPinError('crypto-vault.js failed to load. Press Ctrl+Shift+R.');
+      return;
+    }
+
+    const pin = ($('pinInput').value || '').trim();
+    if (!/^\d{4,6}$/.test(pin)) {
+      showPinError('Enter your 4 to 6 digit numeric PIN.');
+      return;
+    }
+
+    state.isUnlocking = true;
+    const submitBtn = $('pinSubmitBtn');
+    const prevLabel = submitBtn.textContent;
+    submitBtn.disabled = true;
+    submitBtn.textContent = 'Unlocking...';
+
+    try {
+      if (!window.OfficeCryptoVault.db) {
+        await window.OfficeCryptoVault.init();
+      }
+
+      if (!window.OfficeCryptoVault.hasExistingVault()) {
+        const confirmPin = ($('pinConfirmInput').value || '').trim();
+        const apiKey = ($('initialApiKeyInput').value || '').trim();
+        if (pin !== confirmPin) throw new Error('PIN confirmation does not match.');
+        await window.OfficeCryptoVault.setupNewVault(pin, apiKey);
+        showToast('Encrypted vault created.');
+      } else {
+        await window.OfficeCryptoVault.unlockVault(pin);
+      }
+      await onVaultUnlocked();
+    } catch (err) {
+      showPinError(err?.message || 'Unlock failed. Check your PIN and try again.');
+    } finally {
+      state.isUnlocking = false;
+      submitBtn.disabled = false;
+      if (document.body.classList.contains('vault-locked')) {
+        submitBtn.textContent = prevLabel;
       }
     }
   }
@@ -1076,39 +1145,29 @@
   /* ================= Event Wiring ================= */
 
   function wireUiEvents() {
-    $('pinForm').addEventListener('submit', async (e) => {
+    $('pinForm')?.addEventListener('submit', handlePinSubmit);
+    $('pinSubmitBtn')?.addEventListener('click', (e) => {
       e.preventDefault();
-      $('pinError').classList.add('hidden');
-      const pin = $('pinInput').value.trim();
-
-      try {
-        if (!window.OfficeCryptoVault.hasExistingVault()) {
-          const confirmPin = $('pinConfirmInput').value.trim();
-          const apiKey = $('initialApiKeyInput').value.trim();
-          if (pin !== confirmPin) throw new Error('PIN confirmation does not match.');
-          await window.OfficeCryptoVault.setupNewVault(pin, apiKey);
-          showToast('Encrypted vault created.');
-        } else {
-          await window.OfficeCryptoVault.unlockVault(pin);
-        }
-        await onVaultUnlocked();
-      } catch (err) {
-        $('pinError').textContent = err.message || 'Unlock failed.';
-        $('pinError').classList.remove('hidden');
+      handlePinSubmit(e);
+    });
+    $('pinInput')?.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        handlePinSubmit(e);
       }
     });
 
-    $('lockVaultBtn').addEventListener('click', () => {
-      window.OfficeRagEngine.pausePdfEnrichment();
-      window.OfficeCryptoVault.lockVault();
+    $('lockVaultBtn')?.addEventListener('click', () => {
+      window.OfficeRagEngine?.pausePdfEnrichment?.();
+      window.OfficeCryptoVault?.lockVault?.();
     });
 
-    $('toggleSidebarBtn').addEventListener('click', () => {
+    $('toggleSidebarBtn')?.addEventListener('click', () => {
       $('sidebar').classList.toggle('collapsed');
     });
 
-    $('newChatBtn').addEventListener('click', () => createNewTab());
-    $('inlineNewTabBtn').addEventListener('click', () => createNewTab());
+    $('newChatBtn')?.addEventListener('click', () => createNewTab());
+    $('inlineNewTabBtn')?.addEventListener('click', () => createNewTab());
 
     document.querySelectorAll('.cat-tab').forEach((btn) => {
       btn.addEventListener('click', () => {
@@ -1119,21 +1178,20 @@
       });
     });
 
-    // In-chat Search with Highlight & Auto-Jump
-    $('workspaceSearchToggleBtn').addEventListener('click', () => {
+    $('workspaceSearchToggleBtn')?.addEventListener('click', () => {
       $('workspaceSearchBar').classList.toggle('hidden');
       if (!$('workspaceSearchBar').classList.contains('hidden')) {
         $('workspaceSearchInput').focus();
       }
     });
 
-    $('workspaceSearchInput').addEventListener('input', (e) => {
+    $('workspaceSearchInput')?.addEventListener('input', (e) => {
       state.searchQuery = e.target.value;
       renderTabsAndHistory();
       applyInChatSearchHighlights(true);
     });
 
-    $('workspaceSearchInput').addEventListener('keydown', (e) => {
+    $('workspaceSearchInput')?.addEventListener('keydown', (e) => {
       if (e.key === 'Enter') {
         e.preventDefault();
         if (state.searchHitElements.length > 0) {
@@ -1142,15 +1200,15 @@
       }
     });
 
-    $('searchNextBtn').addEventListener('click', () => {
+    $('searchNextBtn')?.addEventListener('click', () => {
       if (state.searchHitElements.length > 0) focusSearchHit(state.searchHitIndex + 1);
     });
 
-    $('searchPrevBtn').addEventListener('click', () => {
+    $('searchPrevBtn')?.addEventListener('click', () => {
       if (state.searchHitElements.length > 0) focusSearchHit(state.searchHitIndex - 1);
     });
 
-    $('clearWorkspaceSearchBtn').addEventListener('click', () => {
+    $('clearWorkspaceSearchBtn')?.addEventListener('click', () => {
       state.searchQuery = '';
       $('workspaceSearchInput').value = '';
       $('workspaceSearchBar').classList.add('hidden');
@@ -1158,8 +1216,7 @@
       renderTabsAndHistory();
     });
 
-    // Archive Actions
-    $('connectFolderBtn').addEventListener('click', async () => {
+    $('connectFolderBtn')?.addEventListener('click', async () => {
       try {
         const handle = await window.OfficeRagEngine.connectNewFolder();
         showConnectedArchiveUi(handle.name, 'Indexing');
@@ -1168,7 +1225,7 @@
       }
     });
 
-    $('reconnectFolderBtn').addEventListener('click', async () => {
+    $('reconnectFolderBtn')?.addEventListener('click', async () => {
       try {
         const handle = await window.OfficeRagEngine.reconnectSavedFolder();
         showConnectedArchiveUi(handle.name, 'Connected');
@@ -1177,7 +1234,7 @@
       }
     });
 
-    $('changeFolderBtn').addEventListener('click', async () => {
+    $('changeFolderBtn')?.addEventListener('click', async () => {
       try {
         const handle = await window.OfficeRagEngine.connectNewFolder();
         showConnectedArchiveUi(handle.name, 'Indexing');
@@ -1186,7 +1243,7 @@
       }
     });
 
-    $('pauseResumeIndexBtn').addEventListener('click', () => {
+    $('pauseResumeIndexBtn')?.addEventListener('click', () => {
       state.isIndexPaused = !state.isIndexPaused;
       if (state.isIndexPaused) {
         window.OfficeRagEngine.pauseIndexing();
@@ -1197,7 +1254,7 @@
       }
     });
 
-    $('pickPrioritySubfolderBtn').addEventListener('click', () => {
+    $('pickPrioritySubfolderBtn')?.addEventListener('click', () => {
       const kw = prompt('Enter priority subfolder keyword (e.g., Commercial/2026):');
       if (kw !== null) {
         window.OfficeRagEngine.setPriorityFolder(kw);
@@ -1205,7 +1262,7 @@
       }
     });
 
-    $('deleteFolderCacheBtn').addEventListener('click', async () => {
+    $('deleteFolderCacheBtn')?.addEventListener('click', async () => {
       if (!confirm('Delete stored local folder metadata index from this browser? Your original files remain untouched.')) {
         return;
       }
@@ -1217,16 +1274,15 @@
       showToast('Local folder metadata index cleared.');
     });
 
-    // Composer Actions
-    $('sendBtn').addEventListener('click', handleSendPrompt);
-    $('promptInput').addEventListener('keydown', (e) => {
+    $('sendBtn')?.addEventListener('click', handleSendPrompt);
+    $('promptInput')?.addEventListener('keydown', (e) => {
       if (e.key === 'Enter' && !e.shiftKey) {
         e.preventDefault();
         handleSendPrompt();
       }
     });
 
-    $('promptInput').addEventListener('paste', async (e) => {
+    $('promptInput')?.addEventListener('paste', async (e) => {
       const items = e.clipboardData?.items || [];
       const files = [];
       for (const item of items) {
@@ -1242,35 +1298,33 @@
       }
     });
 
-    $('fileInput').addEventListener('change', async (e) => {
+    $('fileInput')?.addEventListener('change', async (e) => {
       await ingestUploadedFiles(e.target.files);
       e.target.value = '';
     });
 
-    $('pickArchiveFileBtn').addEventListener('click', openArchivePicker);
-    $('archiveSearchInput').addEventListener('input', (e) => renderArchivePickerResults(e.target.value));
+    $('pickArchiveFileBtn')?.addEventListener('click', openArchivePicker);
+    $('archiveSearchInput')?.addEventListener('input', (e) => renderArchivePickerResults(e.target.value));
 
-    $('quickSaveDraftBtn').addEventListener('click', () => {
+    $('quickSaveDraftBtn')?.addEventListener('click', () => {
       openQuickSaveModal($('promptInput').value.trim());
     });
-    $('confirmQuickSaveBtn').addEventListener('click', confirmQuickSave);
+    $('confirmQuickSaveBtn')?.addEventListener('click', confirmQuickSave);
 
-    // Drag & Drop Overlay
     window.addEventListener('dragover', (e) => {
       e.preventDefault();
-      if (window.OfficeCryptoVault.isUnlocked) $('dropOverlay').classList.remove('hidden');
+      if (window.OfficeCryptoVault?.isUnlocked) $('dropOverlay')?.classList.remove('hidden');
     });
-    $('dropOverlay').addEventListener('dragleave', () => $('dropOverlay').classList.add('hidden'));
-    $('dropOverlay').addEventListener('drop', async (e) => {
+    $('dropOverlay')?.addEventListener('dragleave', () => $('dropOverlay')?.classList.add('hidden'));
+    $('dropOverlay')?.addEventListener('drop', async (e) => {
       e.preventDefault();
-      $('dropOverlay').classList.add('hidden');
-      if (window.OfficeCryptoVault.isUnlocked && e.dataTransfer?.files?.length) {
+      $('dropOverlay')?.classList.add('hidden');
+      if (window.OfficeCryptoVault?.isUnlocked && e.dataTransfer?.files?.length) {
         await ingestUploadedFiles(e.dataTransfer.files);
       }
     });
 
-    // Vault Modal
-    $('openVaultBtn').addEventListener('click', () => {
+    $('openVaultBtn')?.addEventListener('click', () => {
       renderVaultInspector();
       $('vaultModal').classList.remove('hidden');
     });
@@ -1284,9 +1338,9 @@
       });
     });
 
-    $('addManualReferenceBtn').addEventListener('click', () => $('manualRefForm').classList.remove('hidden'));
-    $('cancelManualRefBtn').addEventListener('click', () => $('manualRefForm').classList.add('hidden'));
-    $('saveManualRefBtn').addEventListener('click', async () => {
+    $('addManualReferenceBtn')?.addEventListener('click', () => $('manualRefForm').classList.remove('hidden'));
+    $('cancelManualRefBtn')?.addEventListener('click', () => $('manualRefForm').classList.add('hidden'));
+    $('saveManualRefBtn')?.addEventListener('click', async () => {
       try {
         await window.OfficeCidcoBrain.saveFinalizedReference({
           title: $('manualRefTitle').value.trim(),
@@ -1303,9 +1357,9 @@
       }
     });
 
-    $('addCustomRuleBtn').addEventListener('click', () => $('customRuleForm').classList.remove('hidden'));
-    $('cancelCustomRuleBtn').addEventListener('click', () => $('customRuleForm').classList.add('hidden'));
-    $('saveCustomRuleBtn').addEventListener('click', async () => {
+    $('addCustomRuleBtn')?.addEventListener('click', () => $('customRuleForm').classList.remove('hidden'));
+    $('cancelCustomRuleBtn')?.addEventListener('click', () => $('customRuleForm').classList.add('hidden'));
+    $('saveCustomRuleBtn')?.addEventListener('click', async () => {
       try {
         await window.OfficeCidcoBrain.addCustomRule({
           ruleType: $('customRuleType').value,
@@ -1320,20 +1374,19 @@
       }
     });
 
-    // Settings Modal
-    $('openSettingsBtn').addEventListener('click', () => {
+    $('openSettingsBtn')?.addEventListener('click', () => {
       $('settingsApiKey').value = window.OfficeCryptoVault.getApiKey();
       $('settingsPriorityFolder').value = window.OfficeRagEngine.priorityFolder || '';
       $('settingsCustomPii').value = window.OfficeCryptoVault.getCustomPiiTerms().join(', ');
       $('settingsModal').classList.remove('hidden');
     });
 
-    $('applyPriorityFolderBtn').addEventListener('click', () => {
+    $('applyPriorityFolderBtn')?.addEventListener('click', () => {
       window.OfficeRagEngine.setPriorityFolder($('settingsPriorityFolder').value.trim());
       showToast('Priority folder keyword applied.');
     });
 
-    $('saveSettingsBtn').addEventListener('click', async () => {
+    $('saveSettingsBtn')?.addEventListener('click', async () => {
       await window.OfficeCryptoVault.setApiKey($('settingsApiKey').value.trim());
       const terms = $('settingsCustomPii')
         .value.split(',')
@@ -1344,7 +1397,7 @@
       showToast('Settings saved inside encrypted vault.');
     });
 
-    $('exportBrainBtn').addEventListener('click', () => {
+    $('exportBrainBtn')?.addEventListener('click', () => {
       const jsonStr = window.OfficeCidcoBrain.exportBrainToJson();
       const blob = new Blob([jsonStr], { type: 'application/json' });
       const url = URL.createObjectURL(blob);
@@ -1356,7 +1409,7 @@
       showToast('Brain backup exported.');
     });
 
-    $('importBrainInput').addEventListener('change', async (e) => {
+    $('importBrainInput')?.addEventListener('change', async (e) => {
       const file = e.target.files?.[0];
       if (!file) return;
       try {
@@ -1369,7 +1422,6 @@
       e.target.value = '';
     });
 
-    // Close modal buttons
     document.querySelectorAll('[data-close-modal]').forEach((btn) => {
       btn.addEventListener('click', () => {
         $(btn.dataset.closeModal).classList.add('hidden');
@@ -1378,25 +1430,33 @@
   }
 
   async function bootstrap() {
+    wireUiEvents();
+
     if (typeof pdfjsLib !== 'undefined') {
       pdfjsLib.GlobalWorkerOptions.workerSrc =
         'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
     }
 
-    await window.OfficeCryptoVault.init();
-    await window.OfficeRagEngine.init();
+    try {
+      await window.OfficeCryptoVault?.init?.();
+    } catch (err) {
+      showPinError('Vault init error: ' + (err?.message || err));
+    }
 
-    window.OfficeCryptoVault.setOnLockCallback(() => {
-      window.OfficeRagEngine.pausePdfEnrichment();
+    try {
+      await window.OfficeRagEngine?.init?.();
+    } catch (_) {}
+
+    window.OfficeCryptoVault?.setOnLockCallback?.(() => {
+      window.OfficeRagEngine?.pausePdfEnrichment?.();
       refreshPinModalUi();
     });
 
-    window.OfficeCidcoBrain.setOnChangeCallback(() => {
+    window.OfficeCidcoBrain?.setOnChangeCallback?.(() => {
       renderVaultStats();
     });
 
     bindArchiveWorkerEvents();
-    wireUiEvents();
     refreshPinModalUi();
   }
 
