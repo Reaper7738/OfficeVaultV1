@@ -1,16 +1,21 @@
 /**
  * indexer.worker.js
- * Crash-Free Metadata-First Background Indexer:
- * - Indexes filenames, folder paths, file dates, sizes, and categories across 40,000+ files
- *   in ~20-30 seconds with near-zero browser RAM usage
- * - Extracts lightweight inside text ONLY for small .docx files (< 1.5 MB)
- * - Skips heavy PDFs/images upfront (read live on-demand only when matched)
- * - Non-destructive merge: skips files whose path + lastModified + size already exist in IndexedDB
+ * Crash-Free Metadata + Compact Header Indexer (Update 3):
+ * - Scans filenames, folder paths, sizes, dates, and categories across 40,000+ files
+ * - Extracts concise headerSnippet (first 1,800 chars) for small .docx, .xlsx, .xls, .csv, .txt (< 1.5 MB)
+ * - Leaves PDFs to the RAM-safe main-thread idle enrichment queue (1 file at a time)
+ * - Non-destructive merge: skips files already cached with matching size & lastModified
  */
 
 'use strict';
 
-importScripts('https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.2/jszip.min.js');
+try {
+  importScripts('https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.2/jszip.min.js');
+} catch (_) {}
+
+try {
+  importScripts('https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js');
+} catch (_) {}
 
 const SUPPORTED_EXTS = new Set([
   'pdf',
@@ -28,6 +33,9 @@ const SUPPORTED_EXTS = new Set([
   'tiff'
 ]);
 
+const MAX_HEADER_FILE_BYTES = 1500000;
+const MAX_HEADER_CHARS = 1800;
+
 let isPaused = false;
 let abortFlag = false;
 
@@ -43,21 +51,55 @@ function classifyFileCategory(pathLower) {
   return 'Office Notings';
 }
 
-async function extractDocxSnippet(fileHandle) {
+async function extractDocxHeader(fileObj) {
+  if (typeof JSZip === 'undefined' || fileObj.size > MAX_HEADER_FILE_BYTES) return '';
   try {
-    const file = await fileHandle.getFile();
-    if (file.size > 1500000) return ''; // Cap at 1.5 MB for speed
-    const buf = await file.arrayBuffer();
-    const zip = await JSZip.loadAsync(buf);
+    const zip = await JSZip.loadAsync(await fileObj.arrayBuffer());
     const docXml = zip.file('word/document.xml');
     if (!docXml) return '';
     const rawXml = await docXml.async('string');
-    const plain = rawXml
+    const text = rawXml
       .replace(/<w:p[^>]*>/g, '\n')
       .replace(/<[^>]+>/g, ' ')
-      .replace(/\s+/g, ' ')
+      .replace(/[ \t]+/g, ' ')
+      .replace(/\n{3,}/g, '\n\n')
       .trim();
-    return plain.slice(0, 4500);
+    return text.slice(0, MAX_HEADER_CHARS);
+  } catch (_) {
+    return '';
+  }
+}
+
+async function extractSpreadsheetHeader(fileObj, ext) {
+  if (fileObj.size > MAX_HEADER_FILE_BYTES) return '';
+  try {
+    if (ext === 'csv' && typeof XLSX === 'undefined') {
+      return (await fileObj.text()).slice(0, MAX_HEADER_CHARS);
+    }
+    if (typeof XLSX === 'undefined') return '';
+    const buf = await fileObj.arrayBuffer();
+    const wb = XLSX.read(buf, { type: 'array', sheetRows: 45 });
+    const chunks = [];
+    const sheetNames = wb.SheetNames.slice(0, 2);
+    for (const sName of sheetNames) {
+      const sheet = wb.Sheets[sName];
+      const rows = XLSX.utils.sheet_to_json(sheet, { header: 1, defval: '' });
+      const text = rows
+        .map((r) => r.map((c) => String(c || '').trim()).filter(Boolean).join(' | '))
+        .filter(Boolean)
+        .join('\n');
+      if (text) chunks.push(`[${sName}]\n${text}`);
+    }
+    return chunks.join('\n').slice(0, MAX_HEADER_CHARS);
+  } catch (_) {
+    return '';
+  }
+}
+
+async function extractTextHeader(fileObj) {
+  if (fileObj.size > 500000) return '';
+  try {
+    return (await fileObj.text()).slice(0, MAX_HEADER_CHARS);
   } catch (_) {
     return '';
   }
@@ -96,7 +138,6 @@ self.onmessage = async (event) => {
     const discoveredEntries = [];
     const categoryCounts = {};
 
-    // Tier 1: Ultra-fast directory tree walk (metadata only)
     async function walkDirectory(dirHandle, prefixPath) {
       if (abortFlag) return;
       await waitIfPaused();
@@ -148,7 +189,6 @@ self.onmessage = async (event) => {
       categoryCounts
     });
 
-    // Prioritize matching subfolder if requested
     if (priorityFilter) {
       discoveredEntries.sort((a, b) => {
         const aHit = a.path.toLowerCase().includes(priorityFilter) ? 0 : 1;
@@ -157,8 +197,7 @@ self.onmessage = async (event) => {
       });
     }
 
-    // Tier 2: Lightweight metadata + .docx text extraction in small 300-file batches
-    const BATCH_SIZE = 300;
+    const BATCH_SIZE = 250;
     let batch = [];
     let processedCount = 0;
 
@@ -170,7 +209,6 @@ self.onmessage = async (event) => {
         const fileObj = await item.handle.getFile();
         const sig = `${fileObj.size}_${fileObj.lastModified}`;
 
-        // Skip files already indexed with identical size & modified timestamp
         if (existingSigMap[item.path] === sig) {
           processedCount++;
           if (processedCount % BATCH_SIZE === 0) {
@@ -184,9 +222,13 @@ self.onmessage = async (event) => {
           continue;
         }
 
-        let snippet = '';
+        let headerSnippet = '';
         if (item.ext === 'docx') {
-          snippet = await extractDocxSnippet(item.handle);
+          headerSnippet = await extractDocxHeader(fileObj);
+        } else if (item.ext === 'xlsx' || item.ext === 'xls' || item.ext === 'csv') {
+          headerSnippet = await extractSpreadsheetHeader(fileObj, item.ext);
+        } else if (item.ext === 'txt') {
+          headerSnippet = await extractTextHeader(fileObj);
         }
 
         batch.push({
@@ -197,7 +239,8 @@ self.onmessage = async (event) => {
           category: item.category,
           size: fileObj.size,
           lastModified: fileObj.lastModified,
-          snippet
+          headerSnippet,
+          pdfChecked: item.ext !== 'pdf'
         });
       } catch (_) {}
 
@@ -210,7 +253,7 @@ self.onmessage = async (event) => {
           processedCount,
           totalFiles: discoveredEntries.length
         });
-        batch = []; // Free memory immediately
+        batch = [];
       }
     }
 
