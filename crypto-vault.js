@@ -1,9 +1,9 @@
 /**
  * crypto-vault.js
- * Hardened Zero-Backend Cryptographic Vault:
- * - AES-256-GCM encryption for API key, open chat tabs, Finalized Drafts, and Custom Rules
+ * Hardened Zero-Backend Cryptographic Vault (Update 3):
+ * - AES-256-GCM encryption for API key, open chat tabs (including lockedCase), Finalized Drafts, and Custom Rules
  * - PBKDF2-HMAC-SHA256 with 600,000 iterations
- * - 30-second mouse/keyboard/scroll inactivity full-blur lock (free tab switching & clipboard)
+ * - 2-minute mouse/keyboard/scroll inactivity full-blur lock (free tab switching & clipboard)
  * - Exponential PIN brute-force lockout
  * - Always-on local PII masking shield
  */
@@ -16,7 +16,7 @@
   const ENCRYPTED_DB_NAME = 'OfficeVaultEncryptedVaultDB';
   const ENCRYPTED_STORE = 'encrypted_payloads';
   const PBKDF2_ITERATIONS = 600000;
-  const INACTIVITY_TIMEOUT_MS = 30000; // 30 seconds strict desk privacy lock
+  const INACTIVITY_TIMEOUT_MS = 120000; // 2 minutes inactivity privacy lock
 
   function bufToBase64(buf) {
     const bytes = new Uint8Array(buf);
@@ -246,7 +246,6 @@
 
     async persistVaultData() {
       if (!this.isUnlocked || !this.cryptoKey) return;
-      // Strip transient image preview URLs before encrypting to keep vault compact & fast
       const cleanSessions = (this.vaultData.sessions || []).slice(0, 35).map((s) => ({
         ...s,
         messages: (s.messages || []).map((m) => ({
@@ -326,11 +325,6 @@
       await this.persistVaultData();
     }
 
-    /**
-     * Always-on local PII scrubber: replaces Aadhaar, PAN, Indian mobile numbers,
-     * email addresses, and user-defined sensitive terms with reversible placeholders
-     * before any prompt is transmitted to Gemini.
-     */
     maskText(inputText) {
       let text = String(inputText || '');
       const tokenMap = {};
@@ -344,7 +338,6 @@
         });
       };
 
-      // Custom sensitive terms first
       for (const term of this.getCustomPiiTerms()) {
         const clean = (term || '').trim();
         if (clean.length >= 3) {
@@ -353,13 +346,9 @@
         }
       }
 
-      // Aadhaar (12-digit with optional spaces/hyphens)
       replaceWithToken(/\b\d{4}[\s-]?\d{4}[\s-]?\d{4}\b/g, 'AADHAAR_ID');
-      // PAN Card (ABCDE1234F)
       replaceWithToken(/\b[A-Z]{5}\d{4}[A-Z]\b/g, 'PAN_ID');
-      // Indian Mobile Numbers (+91 or 10-digit starting 6-9)
       replaceWithToken(/(?:\+91[\s-]?)?[6-9]\d{9}\b/g, 'MOBILE_NO');
-      // Email Addresses
       replaceWithToken(/\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g, 'EMAIL_ID');
 
       return { maskedText: text, tokenMap };
